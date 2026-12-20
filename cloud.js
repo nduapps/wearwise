@@ -66,29 +66,24 @@ export const cloud = {
     if (this._fb) await this._fb.authMod.signOut(this._fb.auth);
   },
 
-  _itemsCol() {
+  _col(name) {
     const { fsMod, fs } = this._fb;
-    return fsMod.collection(fs, 'users', this.user.uid, 'items');
+    return fsMod.collection(fs, 'users', this.user.uid, name);
   },
 
-  // Push one item's text record (never the photo).
-  async pushItem(item) {
+  // Push one text record (never photos). Collections: items, wearLogs.
+  async pushDoc(colName, obj) {
     if (!this._fb || !this.user) return;
     const { fsMod } = this._fb;
-    const clean = JSON.parse(JSON.stringify(item));
-    fsMod.setDoc(fsMod.doc(this._itemsCol(), item.id), clean).catch(e => console.warn('sync', e));
+    const clean = JSON.parse(JSON.stringify(obj));
+    fsMod.setDoc(fsMod.doc(this._col(colName), obj.id), clean).catch(e => console.warn('sync', e));
   },
+  pushItem(item) { return this.pushDoc('items', item); },
 
-  async removeItem(id) {
-    if (!this._fb || !this.user) return;
-    const { fsMod } = this._fb;
-    fsMod.deleteDoc(fsMod.doc(this._itemsCol(), id)).catch(e => console.warn('sync', e));
-  },
-
-  async pullItems() {
+  async pullCol(colName) {
     if (!this._fb || !this.user) return [];
     const { fsMod } = this._fb;
-    const snap = await fsMod.getDocs(this._itemsCol());
+    const snap = await fsMod.getDocs(this._col(colName));
     return snap.docs.map(d => d.data());
   }
 };

@@ -180,3 +180,54 @@ ul.plain li { margin: .25rem 0; }
 .sheet-wrap { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: flex-end; justify-content: center; z-index: 40; }
 .sheet { background: #fff; width: 100%; max-width: 520px; border-radius: 18px 18px 0 0; padding: 20px 18px calc(20px + var(--safe-b)); }
 .sheet .row { justify-content: flex-end; margin-top: 10px; }
+
+/* ---------- Phase 2 ---------- */
+.minirow { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 10px; }
+.mini { position: relative; width: 58px; height: 58px; border-radius: 10px; background: #f1ece4; border: 1px solid var(--line); overflow: hidden; padding: 0; display: block; }
+.mini .ph { width: 100%; height: 100%; background: center / contain no-repeat; }
+.mini.look .ph { background-size: cover; }
+.mini.more { display: grid; place-items: center; font-size: .85rem; color: var(--muted); }
+.mini.rm { cursor: pointer; }
+.mini .x { position: absolute; top: 2px; right: 2px; width: 20px; height: 20px; border-radius: 50%; background: rgba(29,42,51,.85); color: #fff; font-size: 14px; line-height: 20px; text-align: center; }
+.minirow.sel { min-height: 40px; }
+.logsum { display: block; text-decoration: none; color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; margin: 6px 0 12px; background: #fbf9f5; }
+.logsum .minirow { margin: 0 0 6px; }
+
+.pickgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+@media (min-width: 520px) { .pickgrid { grid-template-columns: repeat(4, 1fr); } }
+.pick { position: relative; padding: 4px; border: 2px solid var(--line); border-radius: 12px; background: #fff; font: inherit; cursor: pointer; text-align: left; }
+.pick .ph { aspect-ratio: 1; background: #f1ece4 center / contain no-repeat; border-radius: 8px; }
+.pick .pname { display: block; font-size: .74rem; font-weight: 400; padding: 4px 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pick .tick { position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; border-radius: 50%; background: var(--brand); color: #fff; font-size: 14px; display: none; place-items: center; }
+.pick.on { border-color: var(--brand); background: #eef2f5; }
+.pick.on .tick { display: grid; }
+.pick .badge { top: 8px; left: 8px; font-size: .62rem; }
+.lookimg { max-width: 100%; max-height: 320px; border-radius: 10px; display: block; margin-bottom: 8px; }
+
+.lrows { display: grid; gap: 8px; margin: 10px 0; max-height: 50vh; overflow: auto; }
+.lrow { display: flex; align-items: center; gap: 10px; font-weight: 400; }
+.lrow input { width: 22px; height: 22px; flex: 0 0 auto; }
+.lrow .mini { width: 46px; height: 46px; }
+
+.calnav { display: flex; align-items: center; justify-content: space-between; margin: 6px 0 10px; }
+.calnav b { font-size: 1.05rem; text-align: center; }
+.navgap { width: 44px; }
+.calgrid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+.calgrid .wd { text-align: center; font-size: .72rem; color: var(--muted); padding: 4px 0; }
+.cday { position: relative; aspect-ratio: 1; border-radius: 9px; background: #fff; border: 1px solid var(--line); text-decoration: none; color: var(--ink); overflow: hidden; }
+.cday.blank { background: transparent; border: 0; }
+.cday.future { opacity: .5; }
+.cday.today { border: 2px solid var(--accent); }
+.cday .ph { position: absolute; inset: 3px; background: center / contain no-repeat; }
+.cday .dn { position: absolute; top: 2px; left: 4px; font-size: .72rem; font-weight: 600; }
+.cday.has .dn { background: rgba(255,255,255,.85); border-radius: 6px; padding: 0 3px; }
+.cday .cnt { position: absolute; bottom: 2px; right: 3px; font-size: .62rem; background: var(--brand); color: #fff; border-radius: 99px; padding: 0 5px; }
+
+.hist { display: grid; gap: 2px; }
+.hist a { display: flex; justify-content: space-between; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--line); text-decoration: none; color: var(--ink); font-size: .92rem; }
+.hist a:last-child { border-bottom: 0; }
+.daylog .grid { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.daylog .tile .cap { font-size: .74rem; }
+.lookwrap { margin: 6px 0 10px; }
+.look-lg { width: 100%; aspect-ratio: 3 / 4; max-height: 380px; background: #f1ece4 center / contain no-repeat; border-radius: 10px; }
+.sep { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }

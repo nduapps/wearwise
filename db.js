@@ -1,6 +1,6 @@
 // WearWise local storage (IndexedDB). Photos never leave the phone.
 const DB_NAME = 'wearwise';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 let dbPromise = null;
 
 function openDb() {
@@ -11,6 +11,7 @@ function openDb() {
       const db = req.result;
       if (!db.objectStoreNames.contains('items')) db.createObjectStore('items', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos', { keyPath: 'key' });
+      if (!db.objectStoreNames.contains('logs')) db.createObjectStore('logs', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
     };
     req.onsuccess = () => resolve(req.result);
@@ -37,6 +38,9 @@ export const db = {
   getItem: id => tx('items', 'readonly', s => s.get(id)),
   putItem: item => tx('items', 'readwrite', s => s.put(item)),
   deleteItem: id => tx('items', 'readwrite', s => s.delete(id)),
+  allLogs: () => tx('logs', 'readonly', s => s.getAll()),
+  getLog: id => tx('logs', 'readonly', s => s.get(id)),
+  putLog: log => tx('logs', 'readwrite', s => s.put(log)),
   getPhoto: key => tx('photos', 'readonly', s => s.get(key)),
   putPhoto: rec => tx('photos', 'readwrite', s => s.put(rec)),
   deletePhoto: key => tx('photos', 'readwrite', s => s.delete(key)),

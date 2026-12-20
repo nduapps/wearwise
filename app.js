@@ -1,4 +1,4 @@
-// WearWise — Phase 1: sign-in, install, add items with photo tools and tags, wardrobe grid, item detail.
+// WearWise — Phase 1: wardrobe. Phase 2: wear logging, calendar, wear counts, laundry, reminder.
 import { db } from './db.js';
 import { cloud } from './cloud.js';
 import {
@@ -6,7 +6,7 @@ import {
   COLOURS, COLOUR_HEX, MAX_SAVE, THUMB
 } from './image.js';
 
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '2.0.0';
 
 // ---------- Reference lists ----------
 const CATEGORIES = [
@@ -32,6 +32,9 @@ const state = {
   thumbs: new Map(),     // photoKey -> object URL
   filters: { q: '', slot: 'all', colour: '', formality: '', status: 'active', sort: 'recent' },
   draft: null,
+  logs: [],
+  logDraft: null,
+  calMonth: null,
   installEvent: null
 };
 const $app = document.getElementById('app');
@@ -41,7 +44,7 @@ const $view = document.getElementById('view');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const cap = s => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
-const fmtDate = d => d ? new Date(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+const fmtDate = d => d ? (/^\d{4}-\d\d-\d\d$/.test(d) ? parseDay(d) : new Date(d)).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
 const naira = n => '₦' + Number(n).toLocaleString('en-GB', { maximumFractionDigits: 0 });
 const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
@@ -123,7 +126,9 @@ const routes = {
   editor: renderEditor,
   item: renderItem,
   edit: renderEditExisting,
-  calendar: () => renderComing('Calendar', 'Phase 2 adds wear logging and a month calendar showing what you wore each day.'),
+  calendar: renderCalendar,
+  day: renderDay,
+  log: renderLog,
   insights: () => renderComing('Insights', 'Phase 4 adds most and least worn items, idle clothes, gaps and cost per wear.'),
   settings: renderSettings
 };
@@ -131,11 +136,11 @@ const routes = {
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 
 async function route() {
-  const [name, arg] = (location.hash.replace(/^#\/?/, '') || 'today').split('/');
+  const [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'today').split('/');
   const fn = routes[name] || renderToday;
-  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === (name === 'item' || name === 'edit' ? 'wardrobe' : name === 'editor' ? 'add' : name)));
+  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today' }[name] || name)));
   window.scrollTo(0, 0);
-  try { await fn(arg); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
+  try { await fn(...args); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
 }
 window.addEventListener('hashchange', route);
 
@@ -144,24 +149,37 @@ async function renderToday() {
   const items = state.items;
   const active = items.filter(i => i.status !== 'retired');
   const toTag = items.filter(i => i.needsTagging).length;
-  const laundry = items.filter(i => i.status === 'laundry').length;
+  const laundryItems = items.filter(i => i.status === 'laundry');
   const hour = new Date().getHours();
   const greet = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
   const name = cloud.user?.name ? ', ' + esc(cloud.user.name.split(' ')[0]) : '';
+  const today = todayStr();
+  const todays = logsOn(today);
   $view.innerHTML = `
     <section class="hero">
       <p class="muted small">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}</p>
       <h1>${greet}${name}</h1>
     </section>
     ${installBanner()}
+    ${reminderDue() ? `<div class="card banner"><div><b>Log today’s outfit</b><p class="small">You haven’t recorded what you wore today.</p></div><a class="btn primary sm" href="#/log/new/${today}">Log now</a></div>` : ''}
+    <div class="card">
+      <div class="title-row"><h2>Today’s outfit</h2>${todays.length ? `<a class="small" href="#/day/${today}">View day</a>` : ''}</div>
+      ${todays.length ? todays.map(logSummaryHtml).join('') : '<p class="muted">Nothing logged yet today.</p>'}
+      <a class="btn ${todays.length ? 'ghost' : 'primary'} block" href="#/log/new/${today}">${todays.length ? 'Log another outfit today' : 'Log what I’m wearing'}</a>
+    </div>
+    ${laundryItems.length ? `<div class="card">
+      <h2>In laundry (${laundryItems.length})</h2>
+      <div class="minirow">${laundryItems.slice(0, 8).map(i => `<a class="mini" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></a>`).join('')}</div>
+      <div class="row gap wrap"><button class="btn ghost sm" id="allClean">Mark all clean</button><a class="btn ghost sm" href="#/wardrobe" data-quick="laundry">View</a></div>
+    </div>` : ''}
     <div class="stats">
       <a class="stat" href="#/wardrobe"><b>${active.length}</b><span>items</span></a>
       <a class="stat" href="#/wardrobe" data-quick="totag"><b>${toTag}</b><span>to tag</span></a>
-      <a class="stat" href="#/wardrobe" data-quick="laundry"><b>${laundry}</b><span>in laundry</span></a>
+      <a class="stat" href="#/calendar"><b>${daysLoggedThisMonth()}</b><span>days logged this month</span></a>
     </div>
     <div class="card">
       <h2>Build your wardrobe</h2>
-      <p class="muted">Photograph each item once. Outfit suggestions start in Phase 3, so the more you add now, the better they will be.</p>
+      <p class="muted">The more items you add, the better your outfit suggestions will be in Phase 3.</p>
       <div class="row gap wrap">
         <a class="btn primary" href="#/add">Add an item</a>
         <button class="btn ghost" id="bulkBtn">Add several photos</button>
@@ -170,9 +188,9 @@ async function renderToday() {
     <div class="card soft">
       <h2>Coming next</h2>
       <ul class="plain">
-        <li>Phase 2: log what you wear and see it on a calendar</li>
         <li>Phase 3: daily outfit suggestions by occasion and weather</li>
         <li>Phase 4: planner and insights</li>
+        <li>Phase 5: backup and restore</li>
       </ul>
     </div>`;
   $view.querySelectorAll('[data-quick]').forEach(a => a.addEventListener('click', () => {
@@ -180,6 +198,12 @@ async function renderToday() {
     state.filters = { ...state.filters, slot: q === 'totag' ? 'totag' : 'all', status: q === 'laundry' ? 'laundry' : 'active' };
   }));
   document.getElementById('bulkBtn').onclick = () => pickFiles(true).then(bulkImport);
+  const ac = document.getElementById('allClean');
+  if (ac) ac.onclick = async () => {
+    for (const it of laundryItems) { it.status = 'clean'; it.updatedAt = new Date().toISOString(); await db.putItem(it); cloud.pushItem(it); }
+    await loadItems(); toast('All marked clean'); renderToday();
+  };
+  fillThumbs($view);
   bindInstall();
 }
 
@@ -667,7 +691,7 @@ async function renderItem(id) {
       <button class="btn ghost" id="retireBtn">${it.status === 'retired' ? 'Bring back into use' : 'Retire item'}</button>
       <button class="btn danger-ghost" id="deleteBtn">Delete</button>
     </div>
-    <div class="card soft"><h2>Wear history</h2><p class="muted small">Wear logging starts in Phase 2.</p></div>`;
+    ${wearHistoryHtml(it)}`;
 
   const setStatus = async (s, msg) => { it.status = s; await saveItem(it); toast(msg); renderItem(id); };
   document.getElementById('cleanBtn')?.addEventListener('click', () => setStatus('clean', 'Marked as clean'));
@@ -721,15 +745,17 @@ async function renderSettings() {
       <p class="muted small">${pref('bgReady', false) ? 'Background tool is downloaded and works offline.' : 'The background tool downloads once (about 40 MB) the first time you use it.'}</p>
       ${!pref('bgReady', false) ? '<button class="btn ghost sm" id="dlBg">Download it now (Wi-Fi)</button>' : ''}
     </div>
+    ${reminderSettingsHtml()}
     <div class="card">
       <h2>App</h2>
       ${!isStandalone() && state.installEvent ? '<button class="btn primary sm" id="installBtn">Install on home screen</button>' : ''}
       ${!isStandalone() && !state.installEvent && isIOS() ? '<p class="small">To install: tap Share in Safari, then “Add to Home Screen”.</p>' : ''}
       ${isStandalone() ? '<p class="small">Installed on this device.</p>' : ''}
       <p class="small">${state.items.length} items${storage ? ' · ' + storage : ''}</p>
-      <p class="small muted">WearWise version ${APP_VERSION} · Phase 1</p>
+      <p class="small muted">WearWise version ${APP_VERSION} · Phase 2</p>
     </div>`;
   document.getElementById('autoBg').onchange = e => setPref('autoBg', e.target.checked);
+  bindReminderSettings();
   document.getElementById('inBtn')?.addEventListener('click', async () => {
     try { await cloud.signIn(); } catch (e) { toast(e.message, 4000); }
   });
@@ -754,24 +780,30 @@ async function syncNow(manual) {
   if (!cloud.user) return;
   try {
     if (manual) toast('Syncing…');
-    const remote = await cloud.pullItems();
-    const local = await db.allItems();
-    const localMap = new Map(local.map(i => [i.id, i]));
-    const remoteMap = new Map(remote.map(i => [i.id, i]));
-    for (const r of remote) {
-      const l = localMap.get(r.id);
-      if (!l || (r.updatedAt || '') > (l.updatedAt || '')) await db.putItem(r);
-    }
-    for (const l of local) {
-      const r = remoteMap.get(l.id);
-      if (!r || (l.updatedAt || '') > (r.updatedAt || '')) cloud.pushItem(l);
-    }
+    await mergeCol('items', await db.allItems(), r => db.putItem(r));
+    await mergeCol('wearLogs', await db.allLogs(), r => db.putLog(r));
     await loadItems();
+    await loadLogs();
+    await recalcWear();
     if (manual) toast('Sync complete');
     route();
   } catch (e) {
     console.warn(e);
     if (manual) toast('Sync failed. Check your connection.', 4000);
+  }
+}
+
+async function mergeCol(col, local, putLocal) {
+  const remote = await cloud.pullCol(col);
+  const localMap = new Map(local.map(i => [i.id, i]));
+  const remoteMap = new Map(remote.map(i => [i.id, i]));
+  for (const r of remote) {
+    const l = localMap.get(r.id);
+    if (!l || (r.updatedAt || '') > (l.updatedAt || '')) await putLocal(r);
+  }
+  for (const l of local) {
+    const r = remoteMap.get(l.id);
+    if (!r || (l.updatedAt || '') > (r.updatedAt || '')) cloud.pushDoc(col, l);
   }
 }
 
@@ -794,6 +826,462 @@ function renderSignIn() {
 function enterApp() {
   $app.classList.remove('gate');
   route();
+}
+
+// =====================================================================
+// Phase 2: wear logging, calendar, wear counts, laundry, reminder
+// =====================================================================
+function pad2(n) { return String(n).padStart(2, '0'); }
+function dateStr(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
+function todayStr() { return dateStr(new Date()); }
+function parseDay(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
+function addDays(s, n) { const d = parseDay(s); d.setDate(d.getDate() + n); return dateStr(d); }
+function dayLabel(s, long) {
+  if (s === todayStr()) return 'Today';
+  if (s === addDays(todayStr(), -1)) return 'Yesterday';
+  const d = parseDay(s);
+  return d.toLocaleDateString('en-GB', long
+    ? { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }
+    : { weekday: 'short', day: 'numeric', month: 'short', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) });
+}
+
+async function loadLogs() {
+  const all = await db.allLogs();
+  state.logs = all.filter(l => !l.deleted)
+    .sort((a, b) => (b.date + (b.createdAt || '')).localeCompare(a.date + (a.createdAt || '')));
+}
+function logsOn(date) { return state.logs.filter(l => l.date === date).reverse(); }
+function daysLoggedThisMonth() {
+  const prefix = todayStr().slice(0, 7);
+  return new Set(state.logs.filter(l => l.date.startsWith(prefix)).map(l => l.date)).size;
+}
+
+// Wear counts are always worked out from the logs, so editing or deleting a log keeps them right.
+async function recalcWear() {
+  const stats = {};
+  for (const log of state.logs) {
+    for (const id of log.itemIds || []) {
+      const s = stats[id] || (stats[id] = { n: 0, last: null });
+      s.n++;
+      if (!s.last || log.date > s.last) s.last = log.date;
+    }
+  }
+  let changed = false;
+  for (const it of state.items) {
+    const n = stats[it.id]?.n || 0, last = stats[it.id]?.last || null;
+    if ((it.timesWorn || 0) !== n || (it.lastWorn || null) !== last) {
+      it.timesWorn = n; it.lastWorn = last; it.updatedAt = new Date().toISOString();
+      await db.putItem(it); cloud.pushItem(it); changed = true;
+    }
+  }
+  if (changed) await loadItems();
+}
+
+async function saveLog(log) {
+  log.updatedAt = new Date().toISOString();
+  await db.putLog(log);
+  cloud.pushDoc('wearLogs', log);
+  await loadLogs();
+  await recalcWear();
+}
+
+async function deleteLog(log) {
+  if (log.lookPhotoKey) { await db.deletePhoto(log.lookPhotoKey); dropThumb(log.lookPhotoKey); }
+  const tomb = { id: log.id, deleted: true, updatedAt: new Date().toISOString() };
+  await db.putLog(tomb);
+  cloud.pushDoc('wearLogs', tomb);
+  await loadLogs();
+  await recalcWear();
+}
+
+async function fillThumbs(root) {
+  for (const ph of root.querySelectorAll('.ph[data-key]')) {
+    if (ph.dataset.filled) continue;
+    ph.dataset.filled = '1';
+    const url = await thumbUrl(ph.dataset.key);
+    if (url) ph.style.backgroundImage = `url("${url}")`; else ph.classList.add('noimg');
+  }
+}
+
+const itemById = id => state.items.find(i => i.id === id);
+
+function logSummaryHtml(log) {
+  const its = (log.itemIds || []).map(itemById).filter(Boolean);
+  return `<a class="logsum" href="#/log/${log.id}">
+    <div class="minirow">${log.lookPhotoKey ? `<div class="mini look"><div class="ph" data-key="${esc(log.lookPhotoKey)}"></div></div>` : ''}
+      ${its.slice(0, 6).map(i => `<div class="mini"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></div>`).join('')}
+      ${its.length > 6 ? `<div class="mini more">+${its.length - 6}</div>` : ''}</div>
+    <div class="small"><b>${esc(log.occasion || 'No occasion')}</b>${log.place ? ' · ' + esc(log.place) : ''} · ${its.length} item${its.length === 1 ? '' : 's'}</div>
+  </a>`;
+}
+
+function wearHistoryHtml(it) {
+  const hist = state.logs.filter(l => (l.itemIds || []).includes(it.id));
+  return `<div class="card soft"><h2>Wear history</h2>
+    ${hist.length ? `<div class="hist">${hist.slice(0, 30).map(l => `<a href="#/day/${l.date}"><span>${esc(dayLabel(l.date))}</span><span class="muted">${esc(l.occasion || '')}${l.place ? ' · ' + esc(l.place) : ''}</span></a>`).join('')}</div>
+      ${hist.length > 30 ? `<p class="small muted">Showing the latest 30 of ${hist.length}.</p>` : ''}`
+      : '<p class="muted small">Not worn yet. Log an outfit from the Today screen.</p>'}
+  </div>`;
+}
+
+// ---------- Log an outfit ----------
+function newLog(date) {
+  return { id: uid(), date: date || todayStr(), occasion: '', itemIds: [], outfitId: null, place: '', note: '',
+    lookPhotoKey: '', deleted: false, createdAt: new Date().toISOString(), updatedAt: '' };
+}
+
+async function renderLog(arg, arg2) {
+  let d = state.logDraft;
+  if (!d || d.routeKey !== location.hash) {
+    if (arg === 'new' || !arg) {
+      let date = arg2 && /^\d{4}-\d\d-\d\d$/.test(arg2) ? arg2 : todayStr();
+      if (date > todayStr()) date = todayStr();
+      d = { log: newLog(date), isNew: true };
+    } else {
+      const found = await db.getLog(arg);
+      if (!found || found.deleted) { go('#/calendar'); return; }
+      d = { log: { ...found, itemIds: [...(found.itemIds || [])] }, isNew: false };
+    }
+    Object.assign(d, { routeKey: location.hash, slot: 'all', q: '', lookCanvas: null, removeLook: false });
+    state.logDraft = d;
+  }
+  const log = d.log;
+  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const recent = [];
+  const seen = new Set();
+  for (const l of state.logs) {
+    if (l.id === log.id) continue;
+    const sig = [...l.itemIds].sort().join(',');
+    if (!sig || seen.has(sig)) continue;
+    seen.add(sig); recent.push(l);
+    if (recent.length >= 6) break;
+  }
+  $view.innerHTML = `
+    <div class="title-row"><h1>${d.isNew ? 'Log an outfit' : 'Edit outfit'}</h1><button class="btn ghost sm" id="lgCancel">Cancel</button></div>
+    <form id="lgForm" class="form" autocomplete="off">
+      <label class="field">Date<input type="date" name="date" value="${esc(log.date)}" max="${todayStr()}"></label>
+      <div class="field"><span>Occasion</span><div class="chips" id="occChips">
+        ${occasions.map(o => `<button type="button" class="chip ${log.occasion === o ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}
+      </div></div>
+      <div class="field"><span>What you wore <span class="muted small" id="selCount"></span></span>
+        <div id="selected" class="minirow sel"></div>
+      </div>
+      ${recent.length ? `<div class="field"><span>Same as before <span class="muted small">(tap to copy)</span></span>
+        <div class="chips scroll" id="copyRow">${recent.map(l => `<button type="button" class="chip" data-copy="${l.id}">${esc(dayLabel(l.date))}${l.occasion ? ' · ' + esc(l.occasion) : ''}</button>`).join('')}</div></div>` : ''}
+      <div class="field"><span>Tap items to add or remove</span>
+        <input class="search" id="pickQ" type="search" placeholder="Search your wardrobe…" value="${esc(d.q)}">
+        <div class="chips scroll" id="pickSlots">${[['all', 'All'], ...SLOTS].map(([v, l]) => `<button type="button" class="chip ${d.slot === v ? 'on' : ''}" data-slot="${v}">${esc(l)}</button>`).join('')}</div>
+        <div id="picker" class="pickgrid"></div>
+      </div>
+      <details class="more" ${log.place || log.note || log.lookPhotoKey ? 'open' : ''}><summary>Place, note and full-look photo (optional)</summary>
+        <label class="field">Place or event<input name="place" value="${esc(log.place)}" placeholder="e.g. FMC Keffi, St Mark’s harvest"></label>
+        <label class="field">Note<input name="note" value="${esc(log.note)}" placeholder="e.g. Received compliments"></label>
+        <div class="field"><span>Full-look photo</span><div id="lookBox"></div></div>
+      </details>
+      <div class="savebar">
+        <button type="submit" class="btn primary block" id="lgSave">${d.isNew ? 'Save outfit' : 'Save changes'}</button>
+        ${!d.isNew ? '<button type="button" class="btn danger-ghost block" id="lgDelete">Delete this log</button>' : ''}
+      </div>
+    </form>`;
+
+  renderSelected(); renderPicker(); renderLookBox();
+
+  document.getElementById('occChips').onclick = e => {
+    const b = e.target.closest('[data-occ]'); if (!b) return;
+    log.occasion = log.occasion === b.dataset.occ ? '' : b.dataset.occ;
+    document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === log.occasion));
+  };
+  document.getElementById('copyRow')?.addEventListener('click', e => {
+    const b = e.target.closest('[data-copy]'); if (!b) return;
+    const src = state.logs.find(l => l.id === b.dataset.copy);
+    if (!src) return;
+    log.itemIds = src.itemIds.filter(id => itemById(id));
+    if (!log.occasion) {
+      log.occasion = src.occasion;
+      document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === log.occasion));
+    }
+    renderSelected(); renderPicker();
+    toast('Outfit copied — adjust if needed');
+  });
+  document.getElementById('pickQ').oninput = e => { d.q = e.target.value.trim(); renderPicker(); };
+  document.getElementById('pickSlots').onclick = e => {
+    const b = e.target.closest('[data-slot]'); if (!b) return;
+    d.slot = b.dataset.slot;
+    document.querySelectorAll('#pickSlots .chip').forEach(c => c.classList.toggle('on', c.dataset.slot === d.slot));
+    renderPicker();
+  };
+  document.getElementById('lgCancel').onclick = () => { state.logDraft = null; history.length > 1 ? history.back() : go('#/today'); };
+  document.getElementById('lgDelete')?.addEventListener('click', async () => {
+    if (!(await confirmSheet('Delete this log?', 'Wear counts for these items will be updated.', 'Delete', true))) return;
+    await deleteLog(log); state.logDraft = null; toast('Log deleted'); go(`#/day/${log.date}`);
+  });
+
+  document.getElementById('lgForm').onsubmit = async e => {
+    e.preventDefault();
+    if (!log.itemIds.length) { toast('Tap at least one item you wore.'); document.getElementById('picker').scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+    const fd = new FormData(e.target);
+    const date = fd.get('date') || todayStr();
+    if (date > todayStr()) { toast('You can only log today or earlier. Planning ahead comes in Phase 4.'); return; }
+    log.date = date;
+    log.place = (fd.get('place') || '').trim();
+    log.note = (fd.get('note') || '').trim();
+    document.getElementById('lgSave').disabled = true;
+    try {
+      if (d.lookCanvas) {
+        const key = log.lookPhotoKey || 'l_' + log.id;
+        await db.putPhoto({ key, blob: await compress(d.lookCanvas, MAX_SAVE), thumb: await compress(d.lookCanvas, THUMB) });
+        dropThumb(key); log.lookPhotoKey = key;
+      } else if (d.removeLook && log.lookPhotoKey) {
+        await db.deletePhoto(log.lookPhotoKey); dropThumb(log.lookPhotoKey); log.lookPhotoKey = '';
+      }
+      await saveLog(log);
+      const wasNew = d.isNew;
+      state.logDraft = null;
+      toast(wasNew ? 'Outfit logged' : 'Changes saved');
+      if (wasNew && pref('askLaundry', true)) await laundrySheet(log.itemIds);
+      go(log.date === todayStr() ? '#/today' : `#/day/${log.date}`);
+    } catch (err) {
+      console.error(err); toast('Could not save: ' + err.message, 4000);
+      document.getElementById('lgSave').disabled = false;
+    }
+  };
+}
+
+function renderSelected() {
+  const d = state.logDraft, box = document.getElementById('selected');
+  if (!d || !box) return;
+  const its = d.log.itemIds.map(itemById).filter(Boolean);
+  document.getElementById('selCount').textContent = its.length ? `(${its.length} chosen)` : '';
+  box.innerHTML = its.length
+    ? its.map(i => `<button type="button" class="mini rm" data-rm="${i.id}" aria-label="Remove ${esc(itemName(i))}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div><span class="x">×</span></button>`).join('')
+    : '<p class="muted small">Nothing chosen yet.</p>';
+  box.onclick = e => {
+    const b = e.target.closest('[data-rm]'); if (!b) return;
+    d.log.itemIds = d.log.itemIds.filter(id => id !== b.dataset.rm);
+    renderSelected(); renderPicker();
+  };
+  fillThumbs(box);
+}
+
+function renderPicker() {
+  const d = state.logDraft, grid = document.getElementById('picker');
+  if (!d || !grid) return;
+  let list = state.items.filter(i => i.status !== 'retired' || d.log.itemIds.includes(i.id));
+  if (d.slot !== 'all') list = list.filter(i => i.slot === d.slot);
+  if (d.q) {
+    const q = d.q.toLowerCase();
+    list = list.filter(i => [itemName(i), i.category, ...(i.colours || []), ...(i.occasions || [])].filter(Boolean).join(' ').toLowerCase().includes(q));
+  }
+  list.sort((a, b) => (b.lastWorn || '').localeCompare(a.lastWorn || '') || itemName(a).localeCompare(itemName(b)));
+  if (!state.items.length) { grid.innerHTML = '<p class="muted small">Add items to your wardrobe first.</p>'; return; }
+  grid.innerHTML = list.length ? list.map(i => {
+    const on = d.log.itemIds.includes(i.id);
+    return `<button type="button" class="pick ${on ? 'on' : ''}" data-pick="${i.id}">
+      <div class="ph" data-key="${esc(i.photoKey || '')}"></div>
+      <span class="pname">${esc(itemName(i))}</span>
+      ${i.status === 'laundry' ? '<span class="badge">In laundry</span>' : ''}
+      <span class="tick">✓</span></button>`;
+  }).join('') : '<p class="muted small">No items match.</p>';
+  grid.onclick = e => {
+    const b = e.target.closest('[data-pick]'); if (!b) return;
+    const id = b.dataset.pick, arr = d.log.itemIds, i = arr.indexOf(id);
+    if (i >= 0) arr.splice(i, 1); else arr.push(id);
+    b.classList.toggle('on', i < 0);
+    renderSelected();
+  };
+  fillThumbs(grid);
+}
+
+async function renderLookBox() {
+  const d = state.logDraft, box = document.getElementById('lookBox');
+  if (!d || !box) return;
+  let preview = '';
+  if (d.lookCanvas) preview = `<img class="lookimg" src="${d.lookCanvas.toDataURL('image/jpeg', 0.8)}" alt="">`;
+  else if (d.log.lookPhotoKey && !d.removeLook) { const u = await photoUrl(d.log.lookPhotoKey); if (u) preview = `<img class="lookimg" src="${u}" alt="">`; }
+  box.innerHTML = `${preview}<div class="row gap wrap">
+    <button type="button" class="btn ghost sm" id="lookCam">${preview ? 'Retake' : 'Take photo'}</button>
+    <button type="button" class="btn ghost sm" id="lookGal">From gallery</button>
+    ${preview ? '<button type="button" class="btn danger-ghost sm" id="lookRm">Remove</button>' : ''}</div>`;
+  const load = async files => { if (!files[0]) return; d.lookCanvas = await loadImageFile(files[0]); d.removeLook = false; renderLookBox(); };
+  document.getElementById('lookCam').onclick = () => pickFiles(false, true).then(load);
+  document.getElementById('lookGal').onclick = () => pickFiles(false).then(load);
+  const rm = document.getElementById('lookRm');
+  if (rm) rm.onclick = () => { d.lookCanvas = null; d.removeLook = true; renderLookBox(); };
+}
+
+function laundrySheet(ids) {
+  const its = ids.map(itemById).filter(i => i && i.status === 'clean' && !['accessory'].includes(i.slot));
+  if (!its.length) return Promise.resolve();
+  return new Promise(resolve => {
+    const el = document.createElement('div');
+    el.className = 'sheet-wrap';
+    el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">
+      <h3>Send anything to the laundry?</h3>
+      <p class="small muted">Items in the laundry won’t be suggested until you mark them clean.</p>
+      <div class="lrows">${its.map(i => `<label class="lrow"><input type="checkbox" value="${i.id}"><div class="mini"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></div><span>${esc(itemName(i))}</span></label>`).join('')}</div>
+      <div class="row gap"><button class="btn ghost" data-a="no">Not now</button><button class="btn primary" data-a="yes">Send to laundry</button></div></div>`;
+    document.body.appendChild(el);
+    fillThumbs(el);
+    el.addEventListener('click', async e => {
+      const a = e.target.dataset.a;
+      if (!a && e.target !== el) return;
+      if (a === 'yes') {
+        const chosen = [...el.querySelectorAll('input:checked')].map(c => c.value);
+        for (const id of chosen) {
+          const it = itemById(id);
+          if (it) { it.status = 'laundry'; it.updatedAt = new Date().toISOString(); await db.putItem(it); cloud.pushItem(it); }
+        }
+        await loadItems();
+        if (chosen.length) toast(`${chosen.length} item${chosen.length === 1 ? '' : 's'} sent to laundry`);
+      }
+      el.remove(); resolve();
+    });
+  });
+}
+
+// ---------- Calendar ----------
+async function renderCalendar() {
+  if (!state.calMonth) { const n = new Date(); state.calMonth = new Date(n.getFullYear(), n.getMonth(), 1); }
+  const m = state.calMonth, y = m.getFullYear(), mo = m.getMonth();
+  const prefix = `${y}-${pad2(mo + 1)}`;
+  const monthLogs = state.logs.filter(l => l.date.startsWith(prefix));
+  const byDay = {};
+  for (const l of monthLogs.slice().reverse()) (byDay[l.date] ||= []).push(l);
+  const first = (new Date(y, mo, 1).getDay() + 6) % 7;      // Monday first
+  const days = new Date(y, mo + 1, 0).getDate();
+  const today = todayStr();
+  let cells = '';
+  for (let i = 0; i < first; i++) cells += '<div class="cday blank"></div>';
+  for (let dnum = 1; dnum <= days; dnum++) {
+    const ds = `${prefix}-${pad2(dnum)}`;
+    const ls = byDay[ds] || [];
+    let key = '';
+    if (ls.length) { const l = ls[0]; key = l.lookPhotoKey || itemById(l.itemIds[0])?.photoKey || ''; }
+    cells += `<a class="cday ${ds === today ? 'today' : ''} ${ls.length ? 'has' : ''} ${ds > today ? 'future' : ''}" href="#/day/${ds}">
+      ${ls.length ? `<div class="ph" data-key="${esc(key)}"></div>` : ''}<span class="dn">${dnum}</span>${ls.length > 1 ? `<span class="cnt">${ls.length}</span>` : ''}</a>`;
+  }
+  // month summary
+  const counts = {};
+  for (const l of monthLogs) for (const id of l.itemIds) counts[id] = (counts[id] || 0) + 1;
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id, n]) => [itemById(id), n]).filter(([i]) => i);
+  const daysLogged = Object.keys(byDay).length;
+  const elapsed = prefix === today.slice(0, 7) ? Number(today.slice(8)) : prefix < today.slice(0, 7) ? days : 0;
+  $view.innerHTML = `
+    <div class="title-row"><h1>Calendar</h1><a class="btn primary sm" href="#/log/new/${today}">+ Log</a></div>
+    <div class="calnav">
+      <button class="btn ghost sm" id="calPrev" aria-label="Previous month">‹</button>
+      <b>${m.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })}</b>
+      <button class="btn ghost sm" id="calNext" aria-label="Next month">›</button>
+    </div>
+    <div class="calgrid">
+      ${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(w => `<div class="wd">${w}</div>`).join('')}
+      ${cells}
+    </div>
+    ${prefix !== today.slice(0, 7) ? '<div class="center row"><button class="link" id="calToday">Back to this month</button></div>' : ''}
+    <div class="card">
+      <h2>This month</h2>
+      <p>${daysLogged} day${daysLogged === 1 ? '' : 's'} logged${elapsed ? ` of ${elapsed}` : ''} · ${monthLogs.length} outfit${monthLogs.length === 1 ? '' : 's'}</p>
+      ${top.length ? `<p class="small muted">Most worn</p><div class="hist">${top.map(([i, n]) => `<a href="#/item/${i.id}"><span>${esc(itemName(i))}</span><span class="muted">${n}×</span></a>`).join('')}</div>` : ''}
+    </div>`;
+  document.getElementById('calPrev').onclick = () => { state.calMonth = new Date(y, mo - 1, 1); renderCalendar(); };
+  document.getElementById('calNext').onclick = () => { state.calMonth = new Date(y, mo + 1, 1); renderCalendar(); };
+  document.getElementById('calToday')?.addEventListener('click', () => { state.calMonth = null; renderCalendar(); });
+  fillThumbs($view);
+}
+
+// ---------- One day ----------
+async function renderDay(date) {
+  if (!date || !/^\d{4}-\d\d-\d\d$/.test(date)) date = todayStr();
+  const ls = logsOn(date);
+  const canLog = date <= todayStr();
+  $view.innerHTML = `
+    <div class="title-row"><a class="back" href="#/calendar">‹ Calendar</a></div>
+    <div class="calnav">
+      <a class="btn ghost sm" href="#/day/${addDays(date, -1)}" aria-label="Previous day">‹</a>
+      <b>${esc(dayLabel(date, true))}</b>
+      ${date < todayStr() ? `<a class="btn ghost sm" href="#/day/${addDays(date, 1)}" aria-label="Next day">›</a>` : '<span class="navgap"></span>'}
+    </div>
+    ${ls.length ? ls.map(l => {
+      const its = l.itemIds.map(id => itemById(id) || { id, missing: true });
+      return `<div class="card daylog">
+        <div class="title-row"><h2>${esc(l.occasion || 'Outfit')}</h2><a class="btn ghost sm" href="#/log/${l.id}">Edit</a></div>
+        ${l.place ? `<p class="small muted">${esc(l.place)}</p>` : ''}
+        ${l.lookPhotoKey ? `<div class="lookwrap"><div class="ph look-lg" data-key="${esc(l.lookPhotoKey)}"></div></div>` : ''}
+        <div class="grid">${its.map(i => i.missing
+          ? '<div class="tile"><div class="ph noimg"></div><div class="cap muted">Deleted item</div></div>'
+          : `<a class="tile" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div><div class="cap">${esc(itemName(i))}</div></a>`).join('')}</div>
+        ${l.note ? `<p class="small mt">${esc(l.note)}</p>` : ''}
+      </div>`;
+    }).join('') : `<div class="card soft"><p class="muted">${canLog ? 'Nothing logged for this day.' : 'This day hasn’t come yet. Planning ahead comes in Phase 4.'}</p></div>`}
+    ${canLog ? `<a class="btn ${ls.length ? 'ghost' : 'primary'} block" href="#/log/new/${date}">${ls.length ? 'Add another outfit for this day' : 'Log an outfit for this day'}</a>` : ''}`;
+  fillThumbs($view);
+}
+
+// ---------- Reminder ----------
+function reminderDue() {
+  if (!pref('reminderOn', true) || !state.items.length) return false;
+  const now = new Date();
+  const hhmm = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  return hhmm >= pref('reminderTime', '21:00') && !logsOn(todayStr()).length;
+}
+
+function appUrl() { return location.origin + location.pathname.replace(/index\.html$/, ''); }
+
+function googleCalendarLink(time) {
+  const [hh, mm] = time.split(':').map(Number);
+  const d = new Date(); d.setHours(hh, mm, 0, 0);
+  const e = new Date(d.getTime() + 5 * 60000);
+  const f = x => `${x.getFullYear()}${pad2(x.getMonth() + 1)}${pad2(x.getDate())}T${pad2(x.getHours())}${pad2(x.getMinutes())}00`;
+  const p = new URLSearchParams({
+    action: 'TEMPLATE', text: 'Log today’s outfit in WearWise', dates: `${f(d)}/${f(e)}`,
+    ctz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Lagos',
+    details: `Open WearWise: ${appUrl()}#/log/new`, recur: 'RRULE:FREQ=DAILY'
+  });
+  return 'https://calendar.google.com/calendar/render?' + p.toString();
+}
+
+function downloadIcs(time) {
+  const [hh, mm] = time.split(':');
+  const t = todayStr().replace(/-/g, '');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Ndu Apps//WearWise//EN', 'BEGIN:VEVENT',
+    'UID:wearwise-daily-reminder@nduapps.com', `DTSTAMP:${stamp}`, `DTSTART:${t}T${hh}${mm}00`, 'DURATION:PT5M',
+    'RRULE:FREQ=DAILY', 'SUMMARY:Log today’s outfit in WearWise', `URL:${appUrl()}#/log/new`,
+    `DESCRIPTION:Open WearWise: ${appUrl()}#/log/new`,
+    'BEGIN:VALARM', 'TRIGGER:PT0M', 'ACTION:DISPLAY', 'DESCRIPTION:Log today’s outfit', 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' }));
+  a.download = 'WearWise reminder.ics';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+function reminderSettingsHtml() {
+  const t = pref('reminderTime', '21:00');
+  return `<div class="card">
+    <h2>Daily reminder</h2>
+    <label class="field">Reminder time<input type="time" id="remTime" value="${esc(t)}"></label>
+    <label class="toggle"><input type="checkbox" id="remOn" ${pref('reminderOn', true) ? 'checked' : ''}> Remind me on the Today screen</label>
+    <p class="small muted">For an alert on your phone at that time, add a repeating reminder to your calendar:</p>
+    <div class="row gap wrap"><a class="btn ghost sm" id="gcal" target="_blank" rel="noopener" href="${esc(googleCalendarLink(t))}">Add to Google Calendar</a>
+      <button class="btn ghost sm" id="icsBtn">Download calendar file</button></div>
+    <hr class="sep">
+    <label class="toggle"><input type="checkbox" id="askLaundry" ${pref('askLaundry', true) ? 'checked' : ''}> Ask about laundry after logging an outfit</label>
+  </div>`;
+}
+
+function bindReminderSettings() {
+  const time = document.getElementById('remTime');
+  if (!time) return;
+  time.onchange = () => {
+    if (!time.value) return;
+    setPref('reminderTime', time.value);
+    document.getElementById('gcal').href = googleCalendarLink(time.value);
+    toast('Reminder time saved');
+  };
+  document.getElementById('remOn').onchange = e => setPref('reminderOn', e.target.checked);
+  document.getElementById('askLaundry').onchange = e => setPref('askLaundry', e.target.checked);
+  document.getElementById('icsBtn').onclick = () => downloadIcs(time.value || '21:00');
 }
 
 // ---------- Start ----------
@@ -819,6 +1307,7 @@ document.getElementById('ver').textContent = 'v' + APP_VERSION;
 
 (async function start() {
   await loadItems();
+  await loadLogs();
   if (!cloud.configured) { enterApp(); return; }
   let first = true;
   cloud.onChange(user => {
