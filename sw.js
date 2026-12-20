@@ -1,5 +1,5 @@
 // WearWise service worker — keeps the app working offline.
-const VERSION = '3.0.0';
+const VERSION = '4.0.0';
 const SHELL = `wearwise-shell-${VERSION}`;
 const RUNTIME = 'wearwise-runtime-v1'; // libraries and background-removal model (versioned URLs, kept across updates)
 

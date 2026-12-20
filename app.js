@@ -1,4 +1,4 @@
-// WearWise — Phase 1: wardrobe. Phase 2: wear logging, calendar, wear counts, laundry, reminder. Phase 3: weather, suggestions, builder.
+// WearWise — Phase 1: wardrobe. Phase 2: wear logging, calendar, wear counts, laundry, reminder. Phase 3: weather, suggestions, builder. Phase 4: planner, trips, insights.
 import { db } from './db.js';
 import { cloud } from './cloud.js';
 import {
@@ -7,7 +7,7 @@ import {
 } from './image.js';
 import { suggest, pickDistinct, mainOf, alternatives, comboKey } from './suggest.js';
 
-export const APP_VERSION = '3.0.0';
+export const APP_VERSION = '4.0.0';
 
 // ---------- Reference lists ----------
 const CATEGORIES = [
@@ -40,6 +40,8 @@ const state = {
   feedback: [],
   sugg: null,
   builder: null,
+  plans: [],
+  trips: [],
   installEvent: null
 };
 const $app = document.getElementById('app');
@@ -137,7 +139,11 @@ const routes = {
   log: renderLog,
   builder: renderBuilder,
   outfits: renderOutfits,
-  insights: () => renderComing('Insights', 'Phase 4 adds most and least worn items, idle clothes, gaps and cost per wear.'),
+  insights: renderInsights,
+  planner: renderPlanner,
+  plan: renderPlan,
+  trips: renderTrips,
+  trip: renderTrip,
   settings: renderSettings
 };
 
@@ -146,7 +152,7 @@ function go(hash) { if (location.hash === hash) route(); else location.hash = ha
 async function route() {
   const [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'today').split('/');
   const fn = routes[name] || renderToday;
-  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today' }[name] || name)));
+  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today', planner: 'calendar', plan: 'calendar', trips: 'calendar', trip: 'calendar' }[name] || name)));
   window.scrollTo(0, 0);
   try { await fn(...args); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
 }
@@ -171,6 +177,7 @@ async function renderToday() {
     </section>
     ${installBanner()}
     ${reminderDue() ? `<div class="card banner"><div><b>Log today’s outfit</b><p class="small">You haven’t recorded what you wore today.</p></div><a class="btn primary sm" href="#/log/new/${today}">Log now</a></div>` : ''}
+    ${plannedTodayHtml()}
     <div id="suggestBox"></div>
     <div class="card">
       <div class="title-row"><h2>Today’s outfit</h2>${todays.length ? `<a class="small" href="#/day/${today}">View day</a>` : ''}</div>
@@ -182,6 +189,9 @@ async function renderToday() {
       <div class="minirow">${laundryItems.slice(0, 8).map(i => `<a class="mini" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></a>`).join('')}</div>
       <div class="row gap wrap"><button class="btn ghost sm" id="allClean">Mark all clean</button><a class="btn ghost sm" href="#/wardrobe" data-quick="laundry">View</a></div>
     </div>` : ''}
+    <div class="card soft row gap wrap planlinks">
+      <b class="grow">Plan ahead</b><a class="btn ghost sm" href="#/planner">Week planner</a><a class="btn ghost sm" href="#/trips">Trips</a>
+    </div>
     <div class="stats">
       <a class="stat" href="#/wardrobe"><b>${active.length}</b><span>items</span></a>
       <a class="stat" href="#/wardrobe" data-quick="totag"><b>${toTag}</b><span>to tag</span></a>
@@ -198,7 +208,6 @@ async function renderToday() {
     <div class="card soft">
       <h2>Coming next</h2>
       <ul class="plain">
-        <li>Phase 4: planner and insights</li>
         <li>Phase 5: backup and restore</li>
       </ul>
     </div>`;
@@ -214,6 +223,7 @@ async function renderToday() {
   };
   fillThumbs($view);
   bindInstall();
+  $view.querySelectorAll('[data-wearplan]').forEach(b => b.onclick = () => wearPlan(b.dataset.wearplan));
   renderSuggestBox();
   refreshWeather().then(changed => {
     if (!changed || !document.getElementById('wxLine')) return;
@@ -687,7 +697,7 @@ async function renderItem(id) {
     <dl class="facts">
       <dt>Category</dt><dd>${esc(it.category || '—')}</dd>
       <dt>Formality</dt><dd>${it.formality ? `${it.formality} · ${FORMALITY[it.formality]}` : '—'}</dd>
-      <dt>Status</dt><dd>${esc(STATUS[it.status] || '—')}</dd>
+      <dt>Status</dt><dd>${esc(STATUS[it.status] || '—')}${it.status === 'retired' && it.retiredReason ? ` · ${esc(it.retiredReason)}` : ''}</dd>
       <dt>Colours</dt><dd>${(it.colours || []).map(c => `<span class="tag"><i class="sw" style="background:${COLOUR_HEX[c] || '#ccc'}"></i>${esc(cap(c))}</span>`).join('') || '—'}</dd>
       <dt>Occasions</dt><dd>${tags(it.occasions)}</dd>
       <dt>Pattern</dt><dd>${esc(it.pattern || '—')}</dd>
@@ -769,7 +779,7 @@ async function renderSettings() {
       ${!isStandalone() && !state.installEvent && isIOS() ? '<p class="small">To install: tap Share in Safari, then “Add to Home Screen”.</p>' : ''}
       ${isStandalone() ? '<p class="small">Installed on this device.</p>' : ''}
       <p class="small">${state.items.length} items${storage ? ' · ' + storage : ''}</p>
-      <p class="small muted">WearWise version ${APP_VERSION} · Phase 3</p>
+      <p class="small muted">WearWise version ${APP_VERSION} · Phase 4</p>
     </div>`;
   document.getElementById('autoBg').onchange = e => setPref('autoBg', e.target.checked);
   bindReminderSettings();
@@ -802,6 +812,9 @@ async function syncNow(manual) {
     await mergeCol('wearLogs', await db.allLogs(), r => db.putLog(r));
     await mergeCol('outfits', await db.all('outfits'), r => db.put('outfits', r));
     await mergeCol('feedback', await db.all('feedback'), r => db.put('feedback', r));
+    await mergeCol('plans', await db.all('plans'), r => db.put('plans', r));
+    await mergeCol('trips', await db.all('trips'), r => db.put('trips', r));
+    await loadP4();
     await loadP3();
     await loadItems();
     await loadLogs();
@@ -1186,9 +1199,11 @@ async function renderCalendar() {
     const ds = `${prefix}-${pad2(dnum)}`;
     const ls = byDay[ds] || [];
     let key = '';
+    const pl = !ls.length && ds >= today ? plansOn(ds).filter(p => !p.done) : [];
     if (ls.length) { const l = ls[0]; key = l.lookPhotoKey || itemById(l.itemIds[0])?.photoKey || ''; }
-    cells += `<a class="cday ${ds === today ? 'today' : ''} ${ls.length ? 'has' : ''} ${ds > today ? 'future' : ''}" href="#/day/${ds}">
-      ${ls.length ? `<div class="ph" data-key="${esc(key)}"></div>` : ''}<span class="dn">${dnum}</span>${ls.length > 1 ? `<span class="cnt">${ls.length}</span>` : ''}</a>`;
+    else if (pl.length) key = itemById(pl[0].itemIds.find(id => ['top', 'full'].includes(itemById(id)?.slot)) || pl[0].itemIds[0])?.photoKey || '';
+    cells += `<a class="cday ${ds === today ? 'today' : ''} ${ls.length ? 'has' : ''} ${pl.length ? 'planned has' : ''} ${ds > today && !pl.length ? 'future' : ''}" href="#/day/${ds}">
+      ${ls.length || pl.length ? `<div class="ph" data-key="${esc(key)}"></div>` : ''}<span class="dn">${dnum}</span>${ls.length > 1 ? `<span class="cnt">${ls.length}</span>` : ''}</a>`;
   }
   // month summary
   const counts = {};
@@ -1197,7 +1212,7 @@ async function renderCalendar() {
   const daysLogged = Object.keys(byDay).length;
   const elapsed = prefix === today.slice(0, 7) ? Number(today.slice(8)) : prefix < today.slice(0, 7) ? days : 0;
   $view.innerHTML = `
-    <div class="title-row"><h1>Calendar</h1><a class="btn primary sm" href="#/log/new/${today}">+ Log</a></div>
+    <div class="title-row"><h1>Calendar</h1><div class="row gap"><a class="btn ghost sm" href="#/planner">Planner</a><a class="btn primary sm" href="#/log/new/${today}">+ Log</a></div></div>
     <div class="calnav">
       <button class="btn ghost sm" id="calPrev" aria-label="Previous month">‹</button>
       <b>${m.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })}</b>
@@ -1242,7 +1257,9 @@ async function renderDay(date) {
           : `<a class="tile" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div><div class="cap">${esc(itemName(i))}</div></a>`).join('')}</div>
         ${l.note ? `<p class="small mt">${esc(l.note)}</p>` : ''}
       </div>`;
-    }).join('') : `<div class="card soft"><p class="muted">${canLog ? 'Nothing logged for this day.' : 'This day hasn’t come yet. Planning ahead comes in Phase 4.'}</p></div>`}
+    }).join('') : canLog ? `<div class="card soft"><p class="muted">Nothing logged for this day.</p></div>` : ''}
+    ${date >= todayStr() ? `<div class="card ${plansOn(date).length ? '' : 'soft'}"><h2>Planned</h2>${plansOn(date).map(planSummaryHtml).join('') || '<p class="muted small">No outfit planned for this day.</p>'}
+      <a class="btn ghost block" href="#/plan/new/${date}">${plansOn(date).length ? 'Plan another outfit' : 'Plan an outfit for this day'}</a></div>` : ''}
     ${canLog ? `<a class="btn ${ls.length ? 'ghost' : 'primary'} block" href="#/log/new/${date}">${ls.length ? 'Add another outfit for this day' : 'Log an outfit for this day'}</a>` : ''}`;
   fillThumbs($view);
 }
@@ -1701,6 +1718,419 @@ function bindSuggestSettings() {
   });
 }
 
+// =====================================================================
+// Phase 4: week planner, trips and packing list, insights
+// =====================================================================
+async function loadP4() {
+  state.plans = (await db.all('plans')).filter(p => !p.deleted).sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || '').localeCompare(b.createdAt || ''));
+  state.trips = (await db.all('trips')).filter(t => !t.deleted).sort((a, b) => a.start.localeCompare(b.start));
+}
+const plansOn = date => state.plans.filter(p => p.date === date);
+
+async function putRecord(store, obj) {
+  obj.updatedAt = new Date().toISOString();
+  await db.put(store, obj);
+  cloud.pushDoc(store, obj);
+}
+async function removeRecord(store, id) {
+  await putRecord(store, { id, deleted: true });
+}
+
+function newPlan(date, extra = {}) {
+  return { id: uid(), date, occasion: '', itemIds: [], outfitId: null, tripId: null, done: false, logId: null,
+    deleted: false, createdAt: new Date().toISOString(), updatedAt: '', ...extra };
+}
+
+function planSuggestions(date, occasion, excludeMains = new Set()) {
+  const ctx = { ...suggCtx(occasion), weather: weatherFor(date), today: date };
+  const res = suggest(ctx);
+  return { list: pickDistinct(res.outfits, 12, excludeMains), all: res.outfits, shortage: res.shortage };
+}
+
+// ---------- Week planner ----------
+async function renderPlanner() {
+  const today = todayStr();
+  const days = Array.from({ length: 7 }, (_, i) => addDays(today, i));
+  const upcomingTrips = state.trips.filter(t => t.end >= today);
+  $view.innerHTML = `
+    <div class="title-row"><h1>Planner</h1><a class="btn ghost sm" href="#/trips">Trips</a></div>
+    <p class="muted small">Plan outfits for the coming week. On the day, tap “Wear as planned” on the Today screen.</p>
+    ${days.map(ds => {
+      const ps = plansOn(ds);
+      const w = weatherFor(ds);
+      const trip = state.trips.find(t => ds >= t.start && ds <= t.end);
+      return `<div class="card planday">
+        <div class="title-row"><div><b>${esc(dayLabel(ds))}</b>${trip ? ` <span class="tag">✈ ${esc(trip.name)}</span>` : ''}
+          ${w ? `<div class="small muted">${wxIcon(w.code)} ${w.tmax}°C · ${w.rain}% rain</div>` : ''}</div>
+          <a class="btn ${ps.length ? 'ghost' : 'primary'} sm" href="#/plan/new/${ds}">${ps.length ? '+ Add' : 'Plan'}</a></div>
+        ${ps.map(p => planSummaryHtml(p)).join('')}
+      </div>`;
+    }).join('')}
+    ${upcomingTrips.length ? `<div class="card soft"><h2>Upcoming trips</h2><div class="hist">${upcomingTrips.map(t => `<a href="#/trip/${t.id}"><span>${esc(t.name)}</span><span class="muted">${fmtDate(t.start)} – ${fmtDate(t.end)}</span></a>`).join('')}</div></div>` : ''}`;
+  fillThumbs($view);
+}
+
+function planSummaryHtml(p) {
+  const its = p.itemIds.map(itemById).filter(Boolean);
+  const notClean = its.filter(i => i.status !== 'clean').length;
+  return `<a class="logsum ${p.done ? 'done' : ''}" href="#/plan/${p.id}">
+    <div class="minirow">${its.slice(0, 6).map(i => `<div class="mini"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></div>`).join('')}${its.length > 6 ? `<div class="mini more">+${its.length - 6}</div>` : ''}</div>
+    <div class="small"><b>${esc(p.occasion || 'No occasion')}</b> · ${its.length} item${its.length === 1 ? '' : 's'}${p.done ? ' · ✓ worn' : ''}${notClean && !p.done ? ` · <span class="warn-text">${notClean} not clean</span>` : ''}</div>
+  </a>`;
+}
+
+// ---------- Plan editor (reuses the log item picker) ----------
+async function renderPlan(arg, arg2) {
+  let d = state.logDraft;
+  if (!d || d.routeKey !== location.hash || d.kind !== 'plan') {
+    let plan;
+    if (arg === 'new' || !arg) {
+      let date = arg2 && /^\d{4}-\d\d-\d\d$/.test(arg2) ? arg2 : todayStr();
+      if (date < todayStr()) date = todayStr();
+      plan = newPlan(date);
+      plan.occasion = defaultOccasionFor(date);
+    } else {
+      const found = await db.get('plans', arg);
+      if (!found || found.deleted) { go('#/planner'); return; }
+      plan = { ...found, itemIds: [...found.itemIds] };
+    }
+    d = state.logDraft = { kind: 'plan', log: plan, isNew: !arg || arg === 'new', routeKey: location.hash, slot: 'all', q: '', sIdx: -1, sList: null };
+  }
+  const plan = d.log;
+  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const w = weatherFor(plan.date);
+  $view.innerHTML = `
+    <div class="title-row"><h1>${d.isNew ? 'Plan an outfit' : 'Edit plan'}</h1><button class="btn ghost sm" id="plCancel">Cancel</button></div>
+    <form id="plForm" class="form" autocomplete="off">
+      <label class="field">Date<input type="date" name="date" value="${esc(plan.date)}" min="${todayStr()}"></label>
+      ${w ? `<p class="small muted">${wxIcon(w.code)} Forecast ${w.tmax}°C max · ${w.rain}% chance of rain</p>` : ''}
+      <div class="field"><span>Occasion</span><div class="chips" id="occChips">
+        ${occasions.map(o => `<button type="button" class="chip ${plan.occasion === o ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}
+      </div></div>
+      <button type="button" class="btn primary block" id="plSuggest">✨ Suggest an outfit</button>
+      ${state.outfits.length ? `<div class="field mt"><span>Saved outfits</span><div class="chips scroll" id="plSaved">${state.outfits.map(o => `<button type="button" class="chip" data-outfit="${o.id}">★ ${esc(o.name)}</button>`).join('')}</div></div>` : ''}
+      <div class="field mt"><span>Planned items <span class="muted small" id="selCount"></span></span><div id="selected" class="minirow sel"></div></div>
+      <div class="field"><span>Tap items to add or remove</span>
+        <input class="search" id="pickQ" type="search" placeholder="Search your wardrobe…" value="${esc(d.q)}">
+        <div class="chips scroll" id="pickSlots">${[['all', 'All'], ...SLOTS].map(([v, l]) => `<button type="button" class="chip ${d.slot === v ? 'on' : ''}" data-slot="${v}">${esc(l)}</button>`).join('')}</div>
+        <div id="picker" class="pickgrid"></div>
+      </div>
+      <div class="savebar">
+        <button type="submit" class="btn primary block" id="plSave">${d.isNew ? 'Save plan' : 'Save changes'}</button>
+        ${!d.isNew ? '<button type="button" class="btn danger-ghost block" id="plDelete">Delete plan</button>' : ''}
+      </div>
+    </form>`;
+  renderSelected(); renderPicker();
+  document.getElementById('occChips').onclick = e => {
+    const b = e.target.closest('[data-occ]'); if (!b) return;
+    plan.occasion = plan.occasion === b.dataset.occ ? '' : b.dataset.occ; d.sList = null;
+    document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === plan.occasion));
+  };
+  document.querySelector('#plForm [name=date]').onchange = e => { if (e.target.value) { plan.date = e.target.value; d.sList = null; } };
+  document.getElementById('plSuggest').onclick = () => {
+    if (!plan.occasion) { toast('Choose an occasion first.'); return; }
+    if (!d.sList) { const r = planSuggestions(plan.date, plan.occasion); d.sList = r.list; d.sIdx = -1; d.shortage = r.shortage; }
+    if (!d.sList.length) { toast(d.shortage ? `No outfit found: ${d.shortage}` : 'No outfit found for this occasion', 4000); return; }
+    d.sIdx = (d.sIdx + 1) % d.sList.length;
+    plan.itemIds = d.sList[d.sIdx].items.map(i => i.id);
+    renderSelected(); renderPicker();
+    toast(`Idea ${d.sIdx + 1} of ${d.sList.length} · match ${d.sList[d.sIdx].score} — tap again for another`);
+  };
+  document.getElementById('plSaved')?.addEventListener('click', e => {
+    const b = e.target.closest('[data-outfit]'); if (!b) return;
+    const o = state.outfits.find(x => x.id === b.dataset.outfit);
+    plan.itemIds = o.itemIds.filter(id => itemById(id)); plan.outfitId = o.id;
+    if (!plan.occasion && o.occasions?.[0]) plan.occasion = o.occasions[0];
+    renderSelected(); renderPicker(); toast('Saved outfit added');
+  });
+  document.getElementById('pickQ').oninput = e => { d.q = e.target.value.trim(); renderPicker(); };
+  document.getElementById('pickSlots').onclick = e => {
+    const b = e.target.closest('[data-slot]'); if (!b) return;
+    d.slot = b.dataset.slot;
+    document.querySelectorAll('#pickSlots .chip').forEach(c => c.classList.toggle('on', c.dataset.slot === d.slot));
+    renderPicker();
+  };
+  document.getElementById('plCancel').onclick = () => { state.logDraft = null; history.length > 1 ? history.back() : go('#/planner'); };
+  document.getElementById('plDelete')?.addEventListener('click', async () => {
+    if (!(await confirmSheet('Delete this plan?', 'Your items are not affected.', 'Delete', true))) return;
+    await removeRecord('plans', plan.id); await loadP4(); state.logDraft = null; toast('Plan deleted');
+    go(plan.tripId ? `#/trip/${plan.tripId}` : '#/planner');
+  });
+  document.getElementById('plForm').onsubmit = async e => {
+    e.preventDefault();
+    if (!plan.itemIds.length) { toast('Choose items or tap Suggest.'); return; }
+    if (plan.date < todayStr()) { toast('Choose today or a later date.'); return; }
+    await putRecord('plans', plan); await loadP4();
+    state.logDraft = null; toast('Plan saved');
+    go(plan.tripId ? `#/trip/${plan.tripId}` : '#/planner');
+  };
+}
+
+function defaultOccasionFor(date) {
+  const trip = state.trips.find(t => date >= t.start && date <= t.end);
+  if (trip) return 'Travel';
+  return WEEKDAY_OCC[parseDay(date).getDay()];
+}
+
+// Today: planned outfit card
+function plannedTodayHtml() {
+  const ps = plansOn(todayStr()).filter(p => !p.done);
+  if (!ps.length) return '';
+  return `<div class="card planned">
+    <h2>Planned for today</h2>
+    ${ps.map(p => `${planSummaryHtml(p)}<button class="btn primary block" data-wearplan="${p.id}">Wear as planned</button>`).join('')}
+  </div>`;
+}
+async function wearPlan(id) {
+  const p = state.plans.find(x => x.id === id);
+  if (!p) return;
+  const log = newLog(todayStr());
+  log.itemIds = p.itemIds.filter(i => itemById(i)); log.occasion = p.occasion; log.outfitId = p.outfitId || null;
+  await saveLog(log);
+  p.done = true; p.logId = log.id;
+  await putRecord('plans', p); await loadP4();
+  toast('Logged as today’s outfit');
+  if (pref('askLaundry', true)) await laundrySheet(log.itemIds);
+  route();
+}
+
+// ---------- Trips ----------
+async function renderTrips() {
+  const today = todayStr();
+  const upcoming = state.trips.filter(t => t.end >= today), past = state.trips.filter(t => t.end < today).reverse();
+  const row = t => `<a href="#/trip/${t.id}"><span>${esc(t.name)}</span><span class="muted">${fmtDate(t.start)} – ${fmtDate(t.end)}</span></a>`;
+  $view.innerHTML = `
+    <div class="title-row"><a class="back" href="#/planner">‹ Planner</a></div>
+    <h1>Trips</h1>
+    <form class="card form" id="tripForm" autocomplete="off">
+      <h2>New trip</h2>
+      <label class="field">Trip name<input name="name" required placeholder="e.g. Lagos conference"></label>
+      <div class="two"><label class="field">First day<input type="date" name="start" required min="${today}" value="${today}"></label>
+      <label class="field">Last day<input type="date" name="end" required min="${today}" value="${addDays(today, 2)}"></label></div>
+      <label class="field">Destination <span class="muted small">(optional, for the forecast)</span><input name="dest" placeholder="e.g. Lagos"></label>
+      <button class="btn primary block" type="submit">Create trip</button>
+    </form>
+    ${upcoming.length ? `<div class="card"><h2>Upcoming</h2><div class="hist">${upcoming.map(row).join('')}</div></div>` : ''}
+    ${past.length ? `<div class="card soft"><h2>Past trips</h2><div class="hist">${past.map(row).join('')}</div></div>` : ''}`;
+  document.getElementById('tripForm').onsubmit = async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const start = fd.get('start'), end = fd.get('end');
+    if (end < start) { toast('The last day must be on or after the first day.'); return; }
+    const nights = Math.round((parseDay(end) - parseDay(start)) / 86400000) + 1;
+    if (nights > 31) { toast('Trips can be up to 31 days.'); return; }
+    const t = { id: uid(), name: (fd.get('name') || '').trim() || 'Trip', start, end, dest: (fd.get('dest') || '').trim(),
+      dayOcc: {}, extras: defaultExtras(nights), packed: {}, deleted: false, createdAt: new Date().toISOString() };
+    await putRecord('trips', t); await loadP4();
+    go(`#/trip/${t.id}`);
+  };
+}
+
+function defaultExtras(nights) {
+  return [`Underwear × ${nights}`, `Socks × ${nights}`, 'Sleepwear', 'Toiletries', 'Phone charger', 'Medication'].map(label => ({ id: uid(), label }));
+}
+
+async function renderTrip(id) {
+  const t = state.trips.find(x => x.id === id);
+  if (!t) { go('#/trips'); return; }
+  const days = [];
+  for (let ds = t.start; ds <= t.end; ds = addDays(ds, 1)) days.push(ds);
+  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const tripPlans = state.plans.filter(p => p.tripId === t.id);
+  // packing list: every item planned for the trip, once, plus extras
+  const itemIds = [...new Set(tripPlans.flatMap(p => p.itemIds))].filter(i => itemById(i));
+  const packItems = itemIds.map(itemById).sort((a, b) => SLOTS.findIndex(s => s[0] === a.slot) - SLOTS.findIndex(s => s[0] === b.slot));
+  const packedCount = packItems.filter(i => t.packed[i.id]).length + t.extras.filter(x => t.packed[x.id]).length;
+  const totalPack = packItems.length + t.extras.length;
+  $view.innerHTML = `
+    <div class="title-row"><a class="back" href="#/trips">‹ Trips</a><button class="btn danger-ghost sm" id="tDel">Delete trip</button></div>
+    <h1>${esc(t.name)}</h1>
+    <p class="muted small">${fmtDate(t.start)} – ${fmtDate(t.end)} · ${days.length} day${days.length > 1 ? 's' : ''}${t.dest ? ' · ' + esc(t.dest) : ''}</p>
+    <button class="btn primary block" id="tAuto">✨ Plan all days for me</button>
+    <p class="small muted center">Fills days that have no plan yet, using each day’s occasion and a different main item each day.</p>
+    ${days.map(ds => {
+      const ps = tripPlans.filter(p => p.date === ds);
+      const occ = t.dayOcc[ds] || 'Travel';
+      return `<div class="card planday">
+        <div class="title-row"><b>${esc(dayLabel(ds))}</b><select class="occsel" data-day="${ds}">${occasions.map(o => `<option ${o === occ ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></div>
+        ${ps.map(planSummaryHtml).join('') || '<p class="small muted">No outfit planned.</p>'}
+        <a class="btn ghost sm" href="#/plan/new/${ds}" data-tripday="${ds}">${ps.length ? '+ Add outfit' : 'Plan this day'}</a>
+      </div>`;
+    }).join('')}
+    <div class="card">
+      <div class="title-row"><h2>Packing list</h2><span class="small muted">${packedCount} of ${totalPack} packed</span></div>
+      ${packItems.length ? `<p class="small muted">Clothes from your plans</p>
+        <div class="lrows">${packItems.map(i => `<label class="lrow"><input type="checkbox" data-pack="${i.id}" ${t.packed[i.id] ? 'checked' : ''}><div class="mini"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></div><span>${esc(itemName(i))}${i.status !== 'clean' ? ` <span class="warn-text small">(${esc(STATUS[i.status])})</span>` : ''}</span></label>`).join('')}</div>`
+        : '<p class="small muted">Plan the days above and the clothes appear here.</p>'}
+      <p class="small muted mt">Other things</p>
+      <div class="lrows">${t.extras.map(x => `<label class="lrow"><input type="checkbox" data-pack="${x.id}" ${t.packed[x.id] ? 'checked' : ''}><span>${esc(x.label)}</span><button type="button" class="ico-btn" data-rmx="${x.id}" aria-label="Remove">×</button></label>`).join('')}</div>
+      <div class="row gap mt"><input class="search nomargin" id="xNew" placeholder="Add something, e.g. umbrella"><button class="btn ghost sm" id="xAdd">Add</button></div>
+      <button class="btn ghost block mt" id="tShare">Share packing list</button>
+    </div>`;
+  fillThumbs($view);
+  const save = async () => { await putRecord('trips', t); await loadP4(); };
+  $view.querySelectorAll('.occsel').forEach(s => s.onchange = async () => { t.dayOcc[s.dataset.day] = s.value; await save(); });
+  $view.querySelectorAll('[data-tripday]').forEach(a => a.onclick = e => {
+    e.preventDefault();
+    const ds = a.dataset.tripday;
+    const plan = newPlan(ds, { tripId: t.id, occasion: t.dayOcc[ds] || 'Travel' });
+    state.logDraft = { kind: 'plan', log: plan, isNew: true, routeKey: `#/plan/new/${ds}`, slot: 'all', q: '', sIdx: -1, sList: null };
+    location.hash = `#/plan/new/${ds}`;
+  });
+  $view.querySelectorAll('[data-pack]').forEach(c => c.onchange = async () => { t.packed[c.dataset.pack] = c.checked; await save(); renderTrip(id); });
+  $view.querySelectorAll('[data-rmx]').forEach(b => b.onclick = async e => { e.preventDefault(); t.extras = t.extras.filter(x => x.id !== b.dataset.rmx); await save(); renderTrip(id); });
+  document.getElementById('xAdd').onclick = async () => {
+    const v = document.getElementById('xNew').value.trim(); if (!v) return;
+    t.extras.push({ id: uid(), label: v }); await save(); renderTrip(id);
+  };
+  document.getElementById('tAuto').onclick = async () => {
+    const usedMains = new Set(tripPlans.map(p => p.itemIds).flat());
+    let made = 0, missed = 0;
+    for (const ds of days) {
+      if (tripPlans.some(p => p.date === ds)) continue;
+      const occ = t.dayOcc[ds] || 'Travel';
+      const r = planSuggestions(ds, occ, usedMains);
+      const pick = r.list[0] || pickDistinct(r.all, 1)[0];
+      if (!pick) { missed++; continue; }
+      usedMains.add(mainOf(pick));
+      await putRecord('plans', newPlan(ds, { tripId: t.id, occasion: occ, itemIds: pick.items.map(i => i.id) }));
+      made++;
+    }
+    await loadP4();
+    toast(made ? `Planned ${made} day${made > 1 ? 's' : ''}${missed ? ` · ${missed} could not be filled` : ''}` : missed ? 'No suitable outfits found. Check your tags and laundry.' : 'Every day already has a plan.', 4000);
+    renderTrip(id);
+  };
+  document.getElementById('tShare').onclick = async () => {
+    const lines = [`Packing list: ${t.name} (${fmtDate(t.start)} – ${fmtDate(t.end)})`, '',
+      ...packItems.map(i => `${t.packed[i.id] ? '☑' : '☐'} ${itemName(i)}`), ...t.extras.map(x => `${t.packed[x.id] ? '☑' : '☐'} ${x.label}`)];
+    const text = lines.join('\n');
+    try {
+      if (navigator.share) await navigator.share({ title: `Packing list: ${t.name}`, text });
+      else { await navigator.clipboard.writeText(text); toast('Packing list copied'); }
+    } catch (e) { if (e.name !== 'AbortError') { try { await navigator.clipboard.writeText(text); toast('Packing list copied'); } catch { toast('Could not share'); } } }
+  };
+  document.getElementById('tDel').onclick = async () => {
+    if (!(await confirmSheet('Delete this trip?', 'Its planned outfits and packing list are removed. Your items are not affected.', 'Delete', true))) return;
+    for (const p of tripPlans) await removeRecord('plans', p.id);
+    await removeRecord('trips', t.id); await loadP4();
+    toast('Trip deleted'); go('#/trips');
+  };
+}
+
+// ---------- Insights ----------
+function bars(rows, opts = {}) {
+  const max = Math.max(1, ...rows.map(r => r.n));
+  return `<div class="bars">${rows.map(r => `<div class="bar">
+    <span class="bl">${r.sw ? `<i class="sw" style="background:${r.sw}"></i>` : ''}${esc(r.label)}</span>
+    <span class="bt"><span class="bf" style="width:${Math.max(3, Math.round(100 * r.n / max))}%"></span></span>
+    <span class="bn">${opts.money ? naira(r.n) : r.n}</span></div>`).join('')}</div>`;
+}
+
+async function renderInsights() {
+  const months = Number(pref('insightMonths', 3));
+  const idleDays = Number(pref('idleDays', 90));
+  const today = todayStr();
+  const from = (() => { const d = parseDay(today); d.setMonth(d.getMonth() - months); return dateStr(d); })();
+  const inUse = state.items.filter(i => i.status !== 'retired' && i.category);
+  const periodLogs = state.logs.filter(l => l.date >= from);
+  const wornCount = {};
+  for (const l of periodLogs) for (const id of l.itemIds) wornCount[id] = (wornCount[id] || 0) + 1;
+  const daysLogged = new Set(periodLogs.map(l => l.date)).size;
+  const value = inUse.reduce((s, i) => s + (Number(i.cost) || 0), 0);
+
+  const bySlot = SLOTS.map(([s, l]) => ({ label: l, n: inUse.filter(i => i.slot === s).length })).filter(r => r.n);
+  const byForm = Object.entries(FORMALITY).map(([k, v]) => ({ label: `${k} ${v}`, n: inUse.filter(i => String(i.formality) === k).length }));
+  const colourCounts = {};
+  for (const i of inUse) { const c = (i.colours || [])[0]; if (c) colourCounts[c] = (colourCounts[c] || 0) + 1; }
+  const byColour = Object.entries(colourCounts).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([c, n]) => ({ label: cap(c), n, sw: COLOUR_HEX[c] }));
+
+  const most = inUse.filter(i => wornCount[i.id]).sort((a, b) => wornCount[b.id] - wornCount[a.id]).slice(0, 10);
+  const least = inUse.slice().sort((a, b) => (wornCount[a.id] || 0) - (wornCount[b.id] || 0) || (a.lastWorn || '').localeCompare(b.lastWorn || '')).slice(0, 10);
+  const idleCut = addDays(today, -idleDays);
+  const idle = inUse.filter(i => (i.createdAt || '').slice(0, 10) <= idleCut && (!i.lastWorn || i.lastWorn < idleCut) && !(i.idleSnooze && i.idleSnooze > today));
+  const withCost = inUse.filter(i => Number(i.cost) > 0);
+  const cpw = withCost.map(i => ({ i, v: (i.timesWorn || 0) ? Math.round(i.cost / i.timesWorn) : Number(i.cost) })).sort((a, b) => b.v - a.v);
+
+  const monthPrefix = today.slice(0, 7);
+  const occCounts = {};
+  for (const l of state.logs.filter(l => l.date.startsWith(monthPrefix))) if (l.occasion) occCounts[l.occasion] = (occCounts[l.occasion] || 0) + 1;
+  const byOcc = Object.entries(occCounts).sort((a, b) => b[1] - a[1]).map(([label, n]) => ({ label, n }));
+
+  const gaps = findGaps();
+  const itemLink = (i, right) => `<a href="#/item/${i.id}"><span class="hl"><span class="mini xs"><span class="ph" data-key="${esc(i.photoKey || '')}"></span></span>${esc(itemName(i))}</span><span class="muted">${right}</span></a>`;
+
+  $view.innerHTML = `
+    <div class="title-row"><h1>Insights</h1>
+      <select id="inMonths" class="sel-sm">${[3, 6, 12].map(n => `<option value="${n}" ${n === months ? 'selected' : ''}>Last ${n} months</option>`).join('')}</select></div>
+    <div class="stats">
+      <div class="stat"><b>${inUse.length}</b><span>items in use</span></div>
+      <div class="stat"><b>${periodLogs.length}</b><span>outfits logged</span></div>
+      <div class="stat"><b>${daysLogged}</b><span>days logged</span></div>
+    </div>
+    ${value ? `<p class="small muted center">Wardrobe value (items with a cost entered): <b>${naira(value)}</b></p>` : ''}
+
+    ${gaps.length ? `<div class="card banner-soft"><h2>Gaps to fill</h2><ul class="plain">${gaps.map(g => `<li>${esc(g)}</li>`).join('')}</ul></div>` : ''}
+
+    <div class="card"><h2>Idle items <span class="small muted">(not worn in ${idleDays} days)</span></h2>
+      ${idle.length ? `<div class="idle">${idle.map(i => `<div class="idlerow" data-id="${i.id}">
+          <a class="mini" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></a>
+          <div class="idlemeta"><b class="small">${esc(itemName(i))}</b><span class="small muted">${i.lastWorn ? 'Last worn ' + fmtDate(i.lastWorn) : 'Never worn'}</span>
+            <div class="row gap wrap"><button class="btn ghost xs" data-idle="keep">Keep</button><button class="btn ghost xs" data-idle="give">Give away</button><button class="btn ghost xs" data-idle="sell">Sell</button></div></div>
+        </div>`).join('')}</div>` : '<p class="small muted">No idle items. Everything is getting worn.</p>'}
+      <label class="field mt small">Count an item as idle after
+        <select id="idleDays">${[30, 60, 90, 180].map(n => `<option value="${n}" ${n === idleDays ? 'selected' : ''}>${n} days</option>`).join('')}</select></label>
+    </div>
+
+    <div class="card"><h2>Most worn</h2>${most.length ? `<div class="hist">${most.map(i => itemLink(i, `${wornCount[i.id]}×`)).join('')}</div>` : '<p class="small muted">Log some outfits to see this.</p>'}</div>
+    <div class="card"><h2>Least worn</h2>${least.length ? `<div class="hist">${least.map(i => itemLink(i, `${wornCount[i.id] || 0}×`)).join('')}</div>` : '<p class="small muted">No items yet.</p>'}</div>
+
+    <div class="card"><h2>Cost per wear</h2>
+      ${cpw.length ? `<p class="small muted">Highest first — wear these more to get your money’s worth.</p><div class="hist">${cpw.slice(0, 10).map(({ i, v }) => itemLink(i, `${naira(v)} · ${i.timesWorn || 0}×`)).join('')}</div>`
+        : '<p class="small muted">Add a cost to items (Edit › More details) to see this.</p>'}</div>
+
+    ${byOcc.length ? `<div class="card"><h2>Occasions this month</h2>${bars(byOcc)}</div>` : ''}
+    <div class="card"><h2>Wardrobe mix</h2>
+      <p class="small muted">By type</p>${bars(bySlot)}
+      <p class="small muted mt">By formality</p>${bars(byForm)}
+      ${byColour.length ? `<p class="small muted mt">By main colour</p>${bars(byColour)}` : ''}
+    </div>`;
+  fillThumbs($view);
+  document.getElementById('inMonths').onchange = e => { setPref('insightMonths', Number(e.target.value)); renderInsights(); };
+  document.getElementById('idleDays').onchange = e => { setPref('idleDays', Number(e.target.value)); renderInsights(); };
+  $view.querySelectorAll('[data-idle]').forEach(b => b.onclick = async () => {
+    const it = itemById(b.closest('.idlerow').dataset.id); if (!it) return;
+    const act = b.dataset.idle;
+    if (act === 'keep') { it.idleSnooze = addDays(today, idleDays); toast(`Kept · won’t be listed again for ${idleDays} days`); }
+    else {
+      if (!(await confirmSheet(act === 'give' ? 'Give this item away?' : 'Sell this item?', 'It will be retired: removed from your wardrobe and suggestions, but its history is kept.', 'Yes'))) return;
+      it.status = 'retired'; it.retiredReason = act === 'give' ? 'Given away' : 'Sold'; it.retiredOn = today;
+      toast(act === 'give' ? 'Marked as given away' : 'Marked as sold');
+    }
+    await saveItem(it); renderInsights();
+  });
+}
+
+function findGaps() {
+  const clean = state.items.filter(i => i.status === 'clean' && i.category && !i.needsTagging);
+  const count = fn => clean.filter(fn).length;
+  const gaps = [];
+  const formalTops = count(i => (i.slot === 'top' || i.slot === 'full') && i.formality >= 4);
+  const formalBottoms = count(i => i.slot === 'bottom' && i.formality >= 4);
+  const formalFull = count(i => i.slot === 'full' && i.formality >= 4);
+  const formalShoes = count(i => i.slot === 'footwear' && i.formality >= 4);
+  const belts = count(i => i.category === 'Belt');
+  const casualShoes = count(i => i.slot === 'footwear' && i.formality <= 2);
+  const casualTops = count(i => (i.slot === 'top' || i.slot === 'full') && i.formality <= 2);
+  if (!state.items.length) return [];
+  if (formalTops < 2) gaps.push(`Only ${formalTops} clean formal top${formalTops === 1 ? '' : 's'} or native outfit${formalTops === 1 ? '' : 's'} (formality 4–5).`);
+  if (formalBottoms < 2 && formalFull < 2) gaps.push(`Only ${formalBottoms} clean pair${formalBottoms === 1 ? '' : 's'} of formal trousers.`);
+  if (formalShoes < 2) gaps.push(`Only ${formalShoes} clean pair${formalShoes === 1 ? '' : 's'} of formal shoes. Black and brown cover most outfits.`);
+  if (formalBottoms && belts < 2) gaps.push(`Only ${belts} belt${belts === 1 ? '' : 's'}. A black and a brown belt match most shoes.`);
+  if (casualShoes < 1) gaps.push('No clean casual footwear (trainers, sandals) for informal outings.');
+  if (casualTops < 2) gaps.push(`Only ${casualTops} clean casual top${casualTops === 1 ? '' : 's'} for weekends and outings.`);
+  return gaps;
+}
+
 // ---------- Start ----------
 window.addEventListener('beforeinstallprompt', e => {
   e.preventDefault();
@@ -1726,6 +2156,7 @@ document.getElementById('ver').textContent = 'v' + APP_VERSION;
   await loadItems();
   await loadLogs();
   await loadP3();
+  await loadP4();
   if (!cloud.configured) { enterApp(); return; }
   let first = true;
   cloud.onChange(user => {

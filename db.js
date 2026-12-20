@@ -1,6 +1,6 @@
 // WearWise local storage (IndexedDB). Photos never leave the phone.
 const DB_NAME = 'wearwise';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 let dbPromise = null;
 
 function openDb() {
@@ -14,6 +14,8 @@ function openDb() {
       if (!db.objectStoreNames.contains('logs')) db.createObjectStore('logs', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('outfits')) db.createObjectStore('outfits', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('feedback')) db.createObjectStore('feedback', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('plans')) db.createObjectStore('plans', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('trips')) db.createObjectStore('trips', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
     };
     req.onsuccess = () => resolve(req.result);
