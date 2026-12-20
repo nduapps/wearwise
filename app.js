@@ -1,12 +1,13 @@
-// WearWise — Phase 1: wardrobe. Phase 2: wear logging, calendar, wear counts, laundry, reminder.
+// WearWise — Phase 1: wardrobe. Phase 2: wear logging, calendar, wear counts, laundry, reminder. Phase 3: weather, suggestions, builder.
 import { db } from './db.js';
 import { cloud } from './cloud.js';
 import {
   loadImageFile, removeBackground, applyEdits, compress, detectColours,
   COLOURS, COLOUR_HEX, MAX_SAVE, THUMB
 } from './image.js';
+import { suggest, pickDistinct, mainOf, alternatives, comboKey } from './suggest.js';
 
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '3.0.0';
 
 // ---------- Reference lists ----------
 const CATEGORIES = [
@@ -35,6 +36,10 @@ const state = {
   logs: [],
   logDraft: null,
   calMonth: null,
+  outfits: [],
+  feedback: [],
+  sugg: null,
+  builder: null,
   installEvent: null
 };
 const $app = document.getElementById('app');
@@ -93,6 +98,7 @@ function dropThumb(key) {
 }
 
 async function loadItems() {
+  state.sugg = null;
   const all = await db.allItems();
   state.items = all.filter(i => !i.deleted);
 }
@@ -129,6 +135,8 @@ const routes = {
   calendar: renderCalendar,
   day: renderDay,
   log: renderLog,
+  builder: renderBuilder,
+  outfits: renderOutfits,
   insights: () => renderComing('Insights', 'Phase 4 adds most and least worn items, idle clothes, gaps and cost per wear.'),
   settings: renderSettings
 };
@@ -138,7 +146,7 @@ function go(hash) { if (location.hash === hash) route(); else location.hash = ha
 async function route() {
   const [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'today').split('/');
   const fn = routes[name] || renderToday;
-  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today' }[name] || name)));
+  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today' }[name] || name)));
   window.scrollTo(0, 0);
   try { await fn(...args); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
 }
@@ -159,9 +167,11 @@ async function renderToday() {
     <section class="hero">
       <p class="muted small">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}</p>
       <h1>${greet}${name}</h1>
+      <p class="small wx" id="wxLine">${wxLineHtml()}</p>
     </section>
     ${installBanner()}
     ${reminderDue() ? `<div class="card banner"><div><b>Log today’s outfit</b><p class="small">You haven’t recorded what you wore today.</p></div><a class="btn primary sm" href="#/log/new/${today}">Log now</a></div>` : ''}
+    <div id="suggestBox"></div>
     <div class="card">
       <div class="title-row"><h2>Today’s outfit</h2>${todays.length ? `<a class="small" href="#/day/${today}">View day</a>` : ''}</div>
       ${todays.length ? todays.map(logSummaryHtml).join('') : '<p class="muted">Nothing logged yet today.</p>'}
@@ -179,7 +189,7 @@ async function renderToday() {
     </div>
     <div class="card">
       <h2>Build your wardrobe</h2>
-      <p class="muted">The more items you add, the better your outfit suggestions will be in Phase 3.</p>
+      <p class="muted">The more items you tag, the better your outfit ideas become.</p>
       <div class="row gap wrap">
         <a class="btn primary" href="#/add">Add an item</a>
         <button class="btn ghost" id="bulkBtn">Add several photos</button>
@@ -188,7 +198,6 @@ async function renderToday() {
     <div class="card soft">
       <h2>Coming next</h2>
       <ul class="plain">
-        <li>Phase 3: daily outfit suggestions by occasion and weather</li>
         <li>Phase 4: planner and insights</li>
         <li>Phase 5: backup and restore</li>
       </ul>
@@ -205,6 +214,12 @@ async function renderToday() {
   };
   fillThumbs($view);
   bindInstall();
+  renderSuggestBox();
+  refreshWeather().then(changed => {
+    if (!changed || !document.getElementById('wxLine')) return;
+    document.getElementById('wxLine').innerHTML = wxLineHtml();
+    state.sugg = null; renderSuggestBox();
+  });
 }
 
 function installBanner() {
@@ -685,6 +700,7 @@ async function renderItem(id) {
     </dl>
     <div class="actions">
       <a class="btn primary" href="#/edit/${it.id}">${it.needsTagging ? 'Tag this item' : 'Edit'}</a>
+      ${!it.needsTagging && it.category && it.status !== 'retired' ? `<a class="btn ghost" href="#/builder/${it.id}">Build an outfit around this</a>` : ''}
       ${it.status === 'laundry' || it.status === 'tailor'
         ? '<button class="btn ghost" id="cleanBtn">Mark as clean</button>'
         : it.status !== 'retired' ? '<button class="btn ghost" id="laundryBtn">Send to laundry</button>' : ''}
@@ -745,6 +761,7 @@ async function renderSettings() {
       <p class="muted small">${pref('bgReady', false) ? 'Background tool is downloaded and works offline.' : 'The background tool downloads once (about 40 MB) the first time you use it.'}</p>
       ${!pref('bgReady', false) ? '<button class="btn ghost sm" id="dlBg">Download it now (Wi-Fi)</button>' : ''}
     </div>
+    ${suggestSettingsHtml()}
     ${reminderSettingsHtml()}
     <div class="card">
       <h2>App</h2>
@@ -752,10 +769,11 @@ async function renderSettings() {
       ${!isStandalone() && !state.installEvent && isIOS() ? '<p class="small">To install: tap Share in Safari, then “Add to Home Screen”.</p>' : ''}
       ${isStandalone() ? '<p class="small">Installed on this device.</p>' : ''}
       <p class="small">${state.items.length} items${storage ? ' · ' + storage : ''}</p>
-      <p class="small muted">WearWise version ${APP_VERSION} · Phase 2</p>
+      <p class="small muted">WearWise version ${APP_VERSION} · Phase 3</p>
     </div>`;
   document.getElementById('autoBg').onchange = e => setPref('autoBg', e.target.checked);
   bindReminderSettings();
+  bindSuggestSettings();
   document.getElementById('inBtn')?.addEventListener('click', async () => {
     try { await cloud.signIn(); } catch (e) { toast(e.message, 4000); }
   });
@@ -782,6 +800,9 @@ async function syncNow(manual) {
     if (manual) toast('Syncing…');
     await mergeCol('items', await db.allItems(), r => db.putItem(r));
     await mergeCol('wearLogs', await db.allLogs(), r => db.putLog(r));
+    await mergeCol('outfits', await db.all('outfits'), r => db.put('outfits', r));
+    await mergeCol('feedback', await db.all('feedback'), r => db.put('feedback', r));
+    await loadP3();
     await loadItems();
     await loadLogs();
     await recalcWear();
@@ -846,6 +867,7 @@ function dayLabel(s, long) {
 }
 
 async function loadLogs() {
+  state.sugg = null;
   const all = await db.allLogs();
   state.logs = all.filter(l => !l.deleted)
     .sort((a, b) => (b.date + (b.createdAt || '')).localeCompare(a.date + (a.createdAt || '')));
@@ -966,8 +988,8 @@ async function renderLog(arg, arg2) {
       <div class="field"><span>What you wore <span class="muted small" id="selCount"></span></span>
         <div id="selected" class="minirow sel"></div>
       </div>
-      ${recent.length ? `<div class="field"><span>Same as before <span class="muted small">(tap to copy)</span></span>
-        <div class="chips scroll" id="copyRow">${recent.map(l => `<button type="button" class="chip" data-copy="${l.id}">${esc(dayLabel(l.date))}${l.occasion ? ' · ' + esc(l.occasion) : ''}</button>`).join('')}</div></div>` : ''}
+      ${recent.length || state.outfits.length ? `<div class="field"><span>Same as before <span class="muted small">(tap to copy)</span></span>
+        <div class="chips scroll" id="copyRow">${state.outfits.slice(0, 8).map(o => `<button type="button" class="chip" data-outfit="${o.id}">★ ${esc(o.name)}</button>`).join('')}${recent.map(l => `<button type="button" class="chip" data-copy="${l.id}">${esc(dayLabel(l.date))}${l.occasion ? ' · ' + esc(l.occasion) : ''}</button>`).join('')}</div></div>` : ''}
       <div class="field"><span>Tap items to add or remove</span>
         <input class="search" id="pickQ" type="search" placeholder="Search your wardrobe…" value="${esc(d.q)}">
         <div class="chips scroll" id="pickSlots">${[['all', 'All'], ...SLOTS].map(([v, l]) => `<button type="button" class="chip ${d.slot === v ? 'on' : ''}" data-slot="${v}">${esc(l)}</button>`).join('')}</div>
@@ -992,6 +1014,14 @@ async function renderLog(arg, arg2) {
     document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === log.occasion));
   };
   document.getElementById('copyRow')?.addEventListener('click', e => {
+    const ob = e.target.closest('[data-outfit]');
+    if (ob) {
+      const o = state.outfits.find(x => x.id === ob.dataset.outfit);
+      if (!o) return;
+      log.itemIds = o.itemIds.filter(id => itemById(id)); log.outfitId = o.id;
+      if (!log.occasion && o.occasions?.[0]) { log.occasion = o.occasions[0]; document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === log.occasion)); }
+      renderSelected(); renderPicker(); toast('Saved outfit copied'); return;
+    }
     const b = e.target.closest('[data-copy]'); if (!b) return;
     const src = state.logs.find(l => l.id === b.dataset.copy);
     if (!src) return;
@@ -1284,6 +1314,393 @@ function bindReminderSettings() {
   document.getElementById('icsBtn').onclick = () => downloadIcs(time.value || '21:00');
 }
 
+// =====================================================================
+// Phase 3: weather, outfit suggestions, swap, like/dislike, outfit builder
+// =====================================================================
+const DEFAULT_LOC = { lat: 9.0765, lon: 7.3986, name: 'Abuja' };
+const WEEKDAY_OCC = ['Church', 'Work', 'Work', 'Work', 'Work', 'Work', 'Casual outing']; // Sun..Sat
+
+async function loadP3() {
+  state.outfits = (await db.all('outfits')).filter(o => !o.deleted)
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  state.feedback = (await db.all('feedback')).filter(f => !f.deleted);
+}
+
+// ---------- Weather (Open-Meteo, free, no key) ----------
+function weatherFor(date) {
+  const c = pref('weatherCache', null);
+  return c?.days?.find(d => d.date === date) || null;
+}
+async function refreshWeather(force) {
+  const loc = pref('weatherLoc', DEFAULT_LOC);
+  const c = pref('weatherCache', null);
+  const same = c && c.lat === loc.lat && c.lon === loc.lon;
+  if (same && !force && Date.now() - c.fetched < 3 * 3600e3) return false;
+  if (!navigator.onLine) return false;
+  try {
+    const u = `https://api.open-meteo.com/v1/forecast?latitude=${loc.lat}&longitude=${loc.lon}` +
+      '&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code&timezone=auto&forecast_days=4';
+    const r = await fetch(u);
+    if (!r.ok) return false;
+    const j = await r.json();
+    const d = j.daily;
+    const days = d.time.map((t, i) => ({ date: t, tmax: Math.round(d.temperature_2m_max[i]), tmin: Math.round(d.temperature_2m_min[i]),
+      rain: d.precipitation_probability_max?.[i] ?? 0, code: d.weather_code?.[i] ?? 0 }));
+    setPref('weatherCache', { lat: loc.lat, lon: loc.lon, name: loc.name, fetched: Date.now(), days });
+    return true;
+  } catch (e) { console.warn('weather', e); return false; }
+}
+function wxIcon(code) {
+  if (code === 0) return '☀️';
+  if (code <= 3) return '⛅';
+  if (code <= 48) return '🌫️';
+  if (code <= 67) return '🌧️';
+  if (code <= 82) return '🌦️';
+  if (code >= 95) return '⛈️';
+  return '☁️';
+}
+function wxLineHtml() {
+  const w = weatherFor(todayStr());
+  const loc = pref('weatherLoc', DEFAULT_LOC);
+  if (!w) return `<span class="muted">Weather not available${navigator.onLine ? '' : ' offline'} · suggestions ignore weather</span>`;
+  return `${wxIcon(w.code)} ${w.tmax}°C max, ${w.tmin}°C min · ${w.rain}% chance of rain · ${esc(loc.name)}`;
+}
+
+// ---------- Suggestion context ----------
+function todayOccasion() {
+  const t = pref('todayOcc', null);
+  if (t && t.date === todayStr()) return t.occ;
+  return WEEKDAY_OCC[new Date().getDay()];
+}
+function suggCtx(occasion, extra = {}) {
+  return { items: state.items, occasion, weather: weatherFor(todayStr()), locked: [], logs: state.logs,
+    feedback: state.feedback, today: todayStr(), repeatDays: Number(pref('repeatDays', 14)), ...extra };
+}
+
+function computeCards(occasion) {
+  const res = suggest(suggCtx(occasion));
+  const cards = pickDistinct(res.outfits, 3);
+  state.sugg = { occasion, all: res.outfits, cards, shown: new Set(cards.map(mainOf)), shortage: res.shortage, swapSeen: cards.map(() => ({})) };
+}
+
+async function renderSuggestBox() {
+  const box = document.getElementById('suggestBox');
+  if (!box) return;
+  const occ = todayOccasion();
+  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  if (!state.sugg || state.sugg.occasion !== occ || state.sugg.stale) computeCards(occ);
+  const s = state.sugg;
+  const usable = state.items.filter(i => i.category && !i.needsTagging && i.status !== 'retired').length;
+  box.innerHTML = `
+    <div class="card">
+      <div class="title-row"><h2>Outfit ideas</h2><a class="small" href="#/builder">Build my own</a></div>
+      <div class="chips scroll" id="sOcc">${occasions.map(o => `<button class="chip ${o === occ ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}</div>
+      ${usable < 3 ? `<p class="muted mt">Tag at least a top, a bottom and a pair of shoes to get suggestions.</p>`
+        : s.cards.length ? s.cards.map((c, i) => cardHtml(c, i)).join('')
+        : `<p class="muted mt">No complete outfit for ${esc(occ)} right now${s.shortage ? `: ${esc(s.shortage)}` : ''}.</p>`}
+      ${s.cards.length && s.shortage ? `<p class="small muted">Note: ${esc(s.shortage)}.</p>` : ''}
+      ${s.cards.length ? '<button class="btn ghost block" id="sMore">More ideas</button>' : ''}
+    </div>`;
+  document.getElementById('sOcc').onclick = e => {
+    const b = e.target.closest('[data-occ]'); if (!b) return;
+    setPref('todayOcc', { date: todayStr(), occ: b.dataset.occ });
+    renderSuggestBox();
+  };
+  document.getElementById('sMore')?.addEventListener('click', () => {
+    const next = pickDistinct(s.all, 3, s.shown);
+    if (!next.length) { s.shown = new Set(); toast('Starting again from the best ideas'); }
+    s.cards = next.length ? next : pickDistinct(s.all, 3);
+    s.cards.forEach(c => s.shown.add(mainOf(c)));
+    s.swapSeen = s.cards.map(() => ({}));
+    renderSuggestBox();
+  });
+  box.querySelectorAll('.scard').forEach(el => el.addEventListener('click', e => onCardClick(e, Number(el.dataset.i))));
+  fillThumbs(box);
+}
+
+function cardHtml(c, i) {
+  return `<div class="scard" data-i="${i}">
+    <div class="srow">${c.items.map(it => `<button type="button" class="sitem" data-slot="${it.slot}" data-id="${it.id}" title="${esc(itemName(it))}">
+      <div class="ph" data-key="${esc(it.photoKey || '')}"></div><span>${esc(it.category)}</span></button>`).join('')}</div>
+    <p class="swaphint small" hidden>Tap an item to swap it for the next best choice.</p>
+    <div class="smeta"><span class="score" title="Match score out of 100">${c.score}</span><span class="small muted">${esc(c.reasons.slice(0, 3).join(' · ') || 'A balanced combination')}</span></div>
+    <div class="sbtns">
+      <button class="btn primary sm" data-act="wear">Wear this</button>
+      <button class="btn ghost sm" data-act="swap">Swap</button>
+      <button class="btn ghost sm" data-act="save" aria-label="Save outfit">♡ Save</button>
+      <button class="btn ghost sm" data-act="no" aria-label="Not for me">✕</button>
+    </div></div>`;
+}
+
+async function onCardClick(e, i) {
+  const s = state.sugg, c = s.cards[i];
+  if (!c) return;
+  const cardEl = e.currentTarget;
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  const itemBtn = e.target.closest('.sitem');
+  if (itemBtn && cardEl.classList.contains('swapping')) {
+    const slot = itemBtn.dataset.slot;
+    const seen = s.swapSeen[i][slot] || (s.swapSeen[i][slot] = new Set([itemBtn.dataset.id]));
+    let alts = alternatives(c, slot, suggCtx(s.occasion)).filter(a => !seen.has(a.items.find(x => x.slot === slot)?.id));
+    if (!alts.length) { seen.clear(); seen.add(itemBtn.dataset.id); alts = alternatives(c, slot, suggCtx(s.occasion)); }
+    if (!alts.length) { toast('No other clean item suits this slot'); return; }
+    const next = alts[0];
+    seen.add(next.items.find(x => x.slot === slot).id);
+    s.cards[i] = next;
+    await renderSuggestBox();
+    const again = document.querySelector(`.scard[data-i="${i}"]`);
+    again?.classList.add('swapping'); if (again) again.querySelector('.swaphint').hidden = false;
+    return;
+  }
+  if (itemBtn) { go(`#/item/${itemBtn.dataset.id}`); return; }
+  if (act === 'swap') {
+    const on = cardEl.classList.toggle('swapping');
+    cardEl.querySelector('.swaphint').hidden = !on;
+  } else if (act === 'no') {
+    await addFeedback('dislike', c);
+    const replacement = pickDistinct(s.all.filter(x => x.key !== c.key), 1, new Set([...s.shown, ...s.cards.map(mainOf)]))[0];
+    if (replacement) { s.cards[i] = replacement; s.shown.add(mainOf(replacement)); s.swapSeen[i] = {}; }
+    else s.cards.splice(i, 1);
+    toast('Got it — you won’t see that one again');
+    renderSuggestBox();
+  } else if (act === 'save') {
+    const name = window.prompt('Name this outfit', `${s.occasion} outfit`);
+    if (name === null) return;
+    await saveOutfit({ name: name.trim() || `${s.occasion} outfit`, itemIds: c.items.map(x => x.id), occasions: [s.occasion] });
+    await addFeedback('like', c);
+    toast('Outfit saved');
+  } else if (act === 'wear') {
+    await wearOutfit(c.items.map(x => x.id), s.occasion);
+  }
+}
+
+async function wearOutfit(itemIds, occasion) {
+  const log = newLog(todayStr());
+  log.itemIds = [...itemIds];
+  log.occasion = occasion || '';
+  const match = state.outfits.find(o => comboKey(o.itemIds) === comboKey(itemIds));
+  if (match) log.outfitId = match.id;
+  await saveLog(log);
+  state.sugg = null;
+  toast('Logged as today’s outfit');
+  if (pref('askLaundry', true)) await laundrySheet(log.itemIds);
+  go('#/today');
+}
+
+async function addFeedback(kind, c) {
+  const f = { id: uid(), kind, key: comboKey(c.items.map(x => x.id)), occasion: state.sugg?.occasion || '', date: todayStr(),
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+  await db.put('feedback', f);
+  cloud.pushDoc('feedback', f);
+  state.feedback.push(f);
+}
+
+async function saveOutfit({ id, name, itemIds, occasions }) {
+  const items = itemIds.map(itemById).filter(Boolean);
+  const fs = items.filter(i => i.slot !== 'accessory').map(i => Number(i.formality) || 3);
+  const existing = id ? state.outfits.find(o => o.id === id) : null;
+  const o = { ...(existing || { id: uid(), rating: 0, saved: true, deleted: false, createdAt: new Date().toISOString() }),
+    name, itemIds: [...itemIds], occasions: occasions || [], formality: fs.length ? Math.round(fs.reduce((a, b) => a + b, 0) / fs.length) : 3,
+    updatedAt: new Date().toISOString() };
+  await db.put('outfits', o);
+  cloud.pushDoc('outfits', o);
+  await loadP3();
+  return o;
+}
+
+// ---------- Outfit builder ----------
+const BUILD_SLOTS = [['top', 'Top'], ['bottom', 'Bottom'], ['full', 'Full outfit'], ['outer', 'Outer layer'], ['footwear', 'Footwear'], ['accessory', 'Accessories']];
+
+async function renderBuilder(arg) {
+  let b = state.builder;
+  if (!b || (arg && arg !== b.fromArg)) {
+    b = state.builder = { fromArg: arg, occasion: todayOccasion(), picks: { top: [], bottom: [], full: [], outer: [], footwear: [], accessory: [] }, locks: new Set(), editingId: null, name: '' };
+    if (arg && arg.startsWith('o_')) {
+      const o = state.outfits.find(x => x.id === arg.slice(2));
+      if (o) { b.editingId = o.id; b.name = o.name; b.occasion = o.occasions?.[0] || b.occasion; o.itemIds.map(itemById).filter(Boolean).forEach(i => b.picks[i.slot].push(i.id)); }
+    } else if (arg) {
+      const it = itemById(arg);
+      if (it) { b.picks[it.slot] = [it.id]; b.locks.add(it.id); }
+    }
+  }
+  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const ids = Object.values(b.picks).flat();
+  $view.innerHTML = `
+    <div class="title-row"><h1>${b.editingId ? 'Edit outfit' : 'Build an outfit'}</h1><a class="btn ghost sm" href="#/outfits">Saved</a></div>
+    <p class="muted small">Choose items yourself, lock the ones you want to keep 🔒, then let WearWise fill the rest.</p>
+    <div class="field"><span class="lbl">Occasion</span><div class="chips scroll" id="bOcc">${occasions.map(o => `<button class="chip ${o === b.occasion ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}</div></div>
+    <div class="slots">${BUILD_SLOTS.map(([slot, label]) => {
+      const list = b.picks[slot].map(itemById).filter(Boolean);
+      return `<div class="slotrow">
+        <div class="slotlbl">${label}</div>
+        <div class="slotitems">${list.length ? list.map(i => `<div class="slotitem ${b.locks.has(i.id) ? 'locked' : ''}">
+            <div class="mini"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></div>
+            <span class="small">${esc(itemName(i))}</span>
+            <button class="ico-btn" data-lock="${i.id}" aria-label="Lock">${b.locks.has(i.id) ? '🔒' : '🔓'}</button>
+            <button class="ico-btn" data-clear="${i.id}" aria-label="Remove">×</button></div>`).join('') : '<span class="muted small">Empty</span>'}</div>
+        <button class="btn ghost sm" data-choose="${slot}">${slot === 'accessory' ? 'Add' : list.length ? 'Change' : 'Choose'}</button>
+      </div>`;
+    }).join('')}</div>
+    <button class="btn primary block" id="bFill">Fill the rest for me</button>
+    <div class="row gap mt">
+      <button class="btn ghost block" id="bSave" ${ids.length ? '' : 'disabled'}>${b.editingId ? 'Save changes' : 'Save outfit'}</button>
+      <button class="btn ghost block" id="bWear" ${ids.length ? '' : 'disabled'}>Wear today</button>
+    </div>
+    <button class="link small mt" id="bReset">Start again</button>`;
+  fillThumbs($view);
+
+  document.getElementById('bOcc').onclick = e => { const c = e.target.closest('[data-occ]'); if (!c) return; b.occasion = c.dataset.occ; renderBuilder(); };
+  $view.querySelectorAll('[data-lock]').forEach(x => x.onclick = () => { const id = x.dataset.lock; b.locks.has(id) ? b.locks.delete(id) : b.locks.add(id); renderBuilder(); });
+  $view.querySelectorAll('[data-clear]').forEach(x => x.onclick = () => { const id = x.dataset.clear; for (const k in b.picks) b.picks[k] = b.picks[k].filter(v => v !== id); b.locks.delete(id); renderBuilder(); });
+  $view.querySelectorAll('[data-choose]').forEach(x => x.onclick = () => chooseForSlot(x.dataset.choose));
+  document.getElementById('bReset').onclick = () => { state.builder = null; renderBuilder(); };
+  document.getElementById('bFill').onclick = () => {
+    const locked = [...b.locks].filter(id => itemById(id));
+    // a locked full outfit replaces top/bottom and vice versa
+    const res = suggest(suggCtx(b.occasion, { locked }));
+    const best = res.outfits[0];
+    if (!best) { toast(res.shortage ? `Can’t complete it: ${res.shortage}` : 'No matching outfit found', 4000); return; }
+    for (const k in b.picks) b.picks[k] = b.picks[k].filter(id => b.locks.has(id));
+    for (const it of best.items) if (!b.picks[it.slot].includes(it.id)) {
+      if (it.slot === 'accessory') b.picks.accessory.push(it.id); else b.picks[it.slot] = [it.id];
+    }
+    if (b.picks.full.length) { b.picks.top = b.picks.top.filter(id => b.locks.has(id)); b.picks.bottom = b.picks.bottom.filter(id => b.locks.has(id)); }
+    toast(`Filled · match ${best.score}`);
+    renderBuilder();
+  };
+  document.getElementById('bSave').onclick = async () => {
+    const name = window.prompt('Name this outfit', b.name || `${b.occasion} outfit`);
+    if (name === null) return;
+    const o = await saveOutfit({ id: b.editingId, name: name.trim() || `${b.occasion} outfit`, itemIds: Object.values(b.picks).flat(), occasions: [b.occasion] });
+    b.editingId = o.id; b.name = o.name;
+    toast('Outfit saved');
+    renderBuilder();
+  };
+  document.getElementById('bWear').onclick = async () => {
+    const all = Object.values(b.picks).flat();
+    state.builder = null;
+    await wearOutfit(all, b.occasion);
+  };
+}
+
+function chooseForSlot(slot) {
+  const b = state.builder;
+  const list = state.items.filter(i => i.slot === slot && i.status !== 'retired' && !i.needsTagging)
+    .sort((x, y) => (x.status === 'clean' ? 0 : 1) - (y.status === 'clean' ? 0 : 1) || itemName(x).localeCompare(itemName(y)));
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap';
+  el.innerHTML = `<div class="sheet tall" role="dialog" aria-modal="true">
+    <div class="title-row"><h3>Choose ${esc(BUILD_SLOTS.find(s => s[0] === slot)[1].toLowerCase())}</h3><button class="btn ghost sm" data-close>Close</button></div>
+    ${list.length ? `<div class="pickgrid">${list.map(i => `<button type="button" class="pick ${b.picks[slot].includes(i.id) ? 'on' : ''}" data-pick="${i.id}">
+      <div class="ph" data-key="${esc(i.photoKey || '')}"></div><span class="pname">${esc(itemName(i))}</span>
+      ${i.status !== 'clean' ? `<span class="badge">${esc(STATUS[i.status])}</span>` : ''}<span class="tick">✓</span></button>`).join('')}</div>`
+      : '<p class="muted">No tagged items in this slot yet.</p>'}</div>`;
+  document.body.appendChild(el);
+  fillThumbs(el);
+  el.addEventListener('click', e => {
+    if (e.target === el || e.target.closest('[data-close]')) { el.remove(); if (slot === 'accessory') renderBuilder(); return; }
+    const p = e.target.closest('[data-pick]'); if (!p) return;
+    const id = p.dataset.pick;
+    if (slot === 'accessory') {
+      const arr = b.picks.accessory; const k = arr.indexOf(id);
+      if (k >= 0) { arr.splice(k, 1); b.locks.delete(id); } else { arr.push(id); b.locks.add(id); }
+      p.classList.toggle('on', k < 0);
+      return;
+    }
+    b.picks[slot].forEach(old => b.locks.delete(old));
+    b.picks[slot] = [id]; b.locks.add(id);
+    if (slot === 'full') { b.picks.top.forEach(x => b.locks.delete(x)); b.picks.bottom.forEach(x => b.locks.delete(x)); b.picks.top = []; b.picks.bottom = []; }
+    if (slot === 'top' || slot === 'bottom') { b.picks.full.forEach(x => b.locks.delete(x)); b.picks.full = []; }
+    el.remove(); renderBuilder();
+  });
+}
+
+// ---------- Saved outfits ----------
+async function renderOutfits() {
+  const list = state.outfits;
+  $view.innerHTML = `
+    <div class="title-row"><h1>Saved outfits</h1><a class="btn primary sm" href="#/builder">+ Build</a></div>
+    ${list.length ? list.map(o => {
+      const its = o.itemIds.map(itemById).filter(Boolean);
+      const worn = state.logs.filter(l => l.outfitId === o.id || comboKey(l.itemIds) === comboKey(o.itemIds)).length;
+      const unavailable = its.filter(i => i.status !== 'clean');
+      return `<div class="card">
+        <div class="title-row"><h2>${esc(o.name)}</h2><span class="small muted">${esc((o.occasions || []).join(', '))}</span></div>
+        <div class="minirow">${its.map(i => `<a class="mini" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></a>`).join('')}</div>
+        <p class="small muted">Worn ${worn} time${worn === 1 ? '' : 's'}${unavailable.length ? ` · ${unavailable.length} item${unavailable.length > 1 ? 's' : ''} not clean` : ''}${its.length < o.itemIds.length ? ' · some items deleted' : ''}</p>
+        <div class="row gap wrap">
+          <button class="btn primary sm" data-wear="${o.id}">Wear today</button>
+          <a class="btn ghost sm" href="#/builder/o_${o.id}">Edit</a>
+          <button class="btn danger-ghost sm" data-del="${o.id}">Delete</button>
+        </div></div>`;
+    }).join('') : '<div class="card soft"><p class="muted">No saved outfits yet. Tap ♡ Save on a suggestion, or build your own.</p></div>'}`;
+  fillThumbs($view);
+  $view.querySelectorAll('[data-wear]').forEach(b => b.onclick = () => {
+    const o = state.outfits.find(x => x.id === b.dataset.wear);
+    wearOutfit(o.itemIds.filter(id => itemById(id)), o.occasions?.[0] || todayOccasion());
+  });
+  $view.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet('Delete this outfit?', 'The items stay in your wardrobe.', 'Delete', true))) return;
+    const tomb = { id: b.dataset.del, deleted: true, updatedAt: new Date().toISOString() };
+    await db.put('outfits', tomb); cloud.pushDoc('outfits', tomb); await loadP3();
+    toast('Outfit deleted'); renderOutfits();
+  });
+}
+
+// ---------- Settings: weather and suggestions ----------
+function suggestSettingsHtml() {
+  const loc = pref('weatherLoc', DEFAULT_LOC);
+  const rd = Number(pref('repeatDays', 14));
+  return `<div class="card">
+    <h2>Weather and suggestions</h2>
+    <p class="small">Weather location: <b>${esc(loc.name)}</b></p>
+    <div class="row gap wrap"><button class="btn ghost sm" id="wxGps">Use my location</button></div>
+    <div class="row gap mt"><input class="search nomargin" id="wxQ" type="search" placeholder="Or type a town, e.g. Keffi"><button class="btn ghost sm" id="wxFind">Find</button></div>
+    <div id="wxResults" class="hist"></div>
+    <label class="field mt">Avoid repeating items worn in the last
+      <select id="repeatDays">${[7, 14, 21, 30].map(n => `<option value="${n}" ${n === rd ? 'selected' : ''}>${n} days</option>`).join('')}</select></label>
+    <button class="link small" id="fbReset">Clear my likes and dislikes (${state.feedback.length})</button>
+  </div>`;
+}
+function bindSuggestSettings() {
+  const setLoc = async loc => {
+    setPref('weatherLoc', loc); state.sugg = null;
+    toast(`Weather location set to ${loc.name}`);
+    await refreshWeather(true); renderSettings();
+  };
+  document.getElementById('wxGps')?.addEventListener('click', () => {
+    if (!navigator.geolocation) { toast('Location is not available on this device.'); return; }
+    navigator.geolocation.getCurrentPosition(
+      p => setLoc({ lat: Math.round(p.coords.latitude * 1000) / 1000, lon: Math.round(p.coords.longitude * 1000) / 1000, name: 'My location' }),
+      () => toast('Location permission was not given. Type your town instead.', 4000), { timeout: 15000 });
+  });
+  document.getElementById('wxFind')?.addEventListener('click', async () => {
+    const q = document.getElementById('wxQ').value.trim();
+    const out = document.getElementById('wxResults');
+    if (!q) return;
+    if (!navigator.onLine) { toast('You are offline.'); return; }
+    out.innerHTML = '<p class="small muted">Searching…</p>';
+    try {
+      const r = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=en&format=json`);
+      const j = await r.json();
+      const res = j.results || [];
+      out.innerHTML = res.length ? res.map((x, i) => `<a href="#" data-i="${i}"><span>${esc(x.name)}</span><span class="muted">${esc([x.admin1, x.country].filter(Boolean).join(', '))}</span></a>`).join('') : '<p class="small muted">No places found.</p>';
+      out.onclick = e => {
+        const a = e.target.closest('[data-i]'); if (!a) return;
+        e.preventDefault();
+        const x = res[Number(a.dataset.i)];
+        setLoc({ lat: x.latitude, lon: x.longitude, name: x.name });
+      };
+    } catch { out.innerHTML = '<p class="small muted">Search failed. Try again.</p>'; }
+  });
+  document.getElementById('repeatDays')?.addEventListener('change', e => { setPref('repeatDays', Number(e.target.value)); state.sugg = null; toast('Saved'); });
+  document.getElementById('fbReset')?.addEventListener('click', async () => {
+    if (!(await confirmSheet('Clear likes and dislikes?', 'Outfits you marked “Not for me” may be suggested again.', 'Clear'))) return;
+    for (const f of state.feedback) { const t = { id: f.id, deleted: true, updatedAt: new Date().toISOString() }; await db.put('feedback', t); cloud.pushDoc('feedback', t); }
+    await loadP3(); state.sugg = null; toast('Cleared'); renderSettings();
+  });
+}
+
 // ---------- Start ----------
 window.addEventListener('beforeinstallprompt', e => {
   e.preventDefault();
@@ -1308,6 +1725,7 @@ document.getElementById('ver').textContent = 'v' + APP_VERSION;
 (async function start() {
   await loadItems();
   await loadLogs();
+  await loadP3();
   if (!cloud.configured) { enterApp(); return; }
   let first = true;
   cloud.onChange(user => {

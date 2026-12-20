@@ -1,10 +1,10 @@
 // WearWise service worker — keeps the app working offline.
-const VERSION = '2.0.0';
+const VERSION = '3.0.0';
 const SHELL = `wearwise-shell-${VERSION}`;
 const RUNTIME = 'wearwise-runtime-v1'; // libraries and background-removal model (versioned URLs, kept across updates)
 
 const SHELL_FILES = [
-  './', './index.html', './styles.css', './app.js', './db.js', './image.js', './cloud.js', './firebase-config.js',
+  './', './index.html', './styles.css', './app.js', './db.js', './image.js', './suggest.js', './cloud.js', './firebase-config.js',
   './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png'
 ];
 const CDN_HOSTS = ['www.gstatic.com', 'cdn.jsdelivr.net', 'staticimgly.com'];
