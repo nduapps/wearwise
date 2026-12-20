@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>WearWise</title>
+  <meta name="description" content="Photograph your clothes and shoes, get outfit ideas for formal and casual outings, and track what you wear.">
+  <meta name="theme-color" content="#1f3a4d">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="WearWise">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <a href="#/today" class="brand"><img src="icons/icon-192.png" alt="" width="28" height="28">WearWise <span id="ver" class="ver"></span></a>
+      <a href="#/settings" class="gear" aria-label="Settings">⚙︎</a>
+    </header>
+    <main id="view"><p class="muted center" style="margin-top:40vh">Loading…</p></main>
+    <nav class="tabbar">
+      <a href="#/today" data-tab="today"><span>🏠</span>Today</a>
+      <a href="#/wardrobe" data-tab="wardrobe"><span>👔</span>Wardrobe</a>
+      <a href="#/add" data-tab="add" class="add"><span>＋</span>Add</a>
+      <a href="#/calendar" data-tab="calendar"><span>📅</span>Calendar</a>
+      <a href="#/insights" data-tab="insights"><span>📊</span>Insights</a>
+    </nav>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
