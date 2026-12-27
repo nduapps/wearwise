@@ -1,5 +1,5 @@
 // WearWise service worker — keeps the app working offline.
-const VERSION = '4.0.0';
+const VERSION = '4.1.0';
 const SHELL = `wearwise-shell-${VERSION}`;
 const RUNTIME = 'wearwise-runtime-v1'; // libraries and background-removal model (versioned URLs, kept across updates)
 
@@ -28,13 +28,18 @@ self.addEventListener('fetch', event => {
 
   if (url.origin === self.location.origin) {
     if (req.mode === 'navigate') {
+      // Information pages (get.html, privacy.html, delete-account.html) are normal web pages, not the app.
+      if (/\/(?!index\.html$)[^/]+\.html$/.test(url.pathname)) {
+        event.respondWith(fetch(req).catch(() => caches.match('./index.html', { ignoreSearch: true })));
+        return;
+      }
       event.respondWith(caches.match('./index.html', { ignoreSearch: true }).then(r => r || fetch(req)));
       return;
     }
     if (url.pathname.endsWith('/firebase-config.js')) {
       // Always try the latest settings first, so pasting Firebase details takes effect without a new version.
       event.respondWith(fetch(req, { cache: 'no-store' }).then(res => {
-        if (res.ok) caches.open(SHELL).then(c => c.put('./firebase-config.js', res.clone()));
+        if (res.ok) { const copy = res.clone(); caches.open(SHELL).then(c => c.put('./firebase-config.js', copy)); }
         return res;
       }).catch(() => caches.match('./firebase-config.js')));
       return;

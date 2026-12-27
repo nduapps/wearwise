@@ -52,5 +52,13 @@ export const db = {
   putPhoto: rec => tx('photos', 'readwrite', s => s.put(rec)),
   deletePhoto: key => tx('photos', 'readwrite', s => s.delete(key)),
   getMeta: key => tx('meta', 'readonly', s => s.get(key)).then(r => (r ? r.value : undefined)),
+  // Used by "Delete my account and data": empties every store on this phone.
+  clearAll: () => openDb().then(d => new Promise((resolve, reject) => {
+    const names = [...d.objectStoreNames];
+    const t = d.transaction(names, 'readwrite');
+    names.forEach(n => t.objectStore(n).clear());
+    t.oncomplete = () => resolve();
+    t.onerror = t.onabort = () => reject(t.error);
+  })),
   setMeta: (key, value) => tx('meta', 'readwrite', s => s.put({ key, value }))
 };

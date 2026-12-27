@@ -7,7 +7,7 @@ import {
 } from './image.js';
 import { suggest, pickDistinct, mainOf, alternatives, comboKey } from './suggest.js';
 
-export const APP_VERSION = '4.0.0';
+export const APP_VERSION = '4.1.0';
 
 // ---------- Reference lists ----------
 const CATEGORIES = [
@@ -779,8 +779,16 @@ async function renderSettings() {
       ${!isStandalone() && !state.installEvent && isIOS() ? '<p class="small">To install: tap Share in Safari, then “Add to Home Screen”.</p>' : ''}
       ${isStandalone() ? '<p class="small">Installed on this device.</p>' : ''}
       <p class="small">${state.items.length} items${storage ? ' · ' + storage : ''}</p>
+      <p class="small"><a href="get.html">About WearWise and how to install it</a><br><a href="privacy.html">Privacy policy</a><br><a href="mailto:handyapps.mid26@gmail.com?subject=WearWise">Email support</a></p>
       <p class="small muted">WearWise version ${APP_VERSION} · Phase 4</p>
+    </div>
+    <div class="card">
+      <h2>Delete my data</h2>
+      <p class="muted small">${u ? 'Permanently deletes your WearWise account, everything synced to it, and everything on this phone, photos included.'
+        : 'Permanently deletes your whole wardrobe from this phone, photos included.'}</p>
+      <button class="btn danger-ghost sm" id="wipeBtn">${u ? 'Delete my account and data' : 'Delete everything on this phone'}</button>
     </div>`;
+  document.getElementById('wipeBtn').onclick = () => deleteEverything();
   document.getElementById('autoBg').onchange = e => setPref('autoBg', e.target.checked);
   bindReminderSettings();
   bindSuggestSettings();
@@ -803,9 +811,60 @@ async function renderSettings() {
   bindInstall();
 }
 
+// ---------- Delete account and data ----------
+function typeDeleteSheet(title, body) {
+  return new Promise(resolve => {
+    const el = document.createElement('div');
+    el.className = 'sheet-wrap';
+    el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">
+      <h3>${esc(title)}</h3><p>${esc(body)}</p>
+      <label class="field">Type DELETE to confirm<input id="delWord" autocomplete="off" autocapitalize="characters"></label>
+      <div class="row gap"><button class="btn ghost" data-a="no">Cancel</button>
+      <button class="btn danger" data-a="yes" disabled>Delete</button></div></div>`;
+    const yes = el.querySelector('[data-a="yes"]');
+    el.querySelector('#delWord').oninput = e => { yes.disabled = e.target.value.trim().toUpperCase() !== 'DELETE'; };
+    el.addEventListener('click', e => {
+      const a = e.target.dataset.a;
+      if (a || e.target === el) { el.remove(); resolve(a === 'yes'); }
+    });
+    document.body.appendChild(el);
+  });
+}
+
+async function deleteEverything() {
+  const u = cloud.user;
+  if (u && !navigator.onLine) { toast('Connect to the internet first, so your account can be deleted too.', 4000); return; }
+  const ok = await typeDeleteSheet(u ? 'Delete your account and data?' : 'Delete everything on this phone?',
+    u ? `This removes the WearWise account for ${u.email}, everything synced to it, and all items, photos and outfits on this phone. It cannot be undone.`
+      : `This removes all items, photos and outfits from this phone. It cannot be undone.${cloud.configured ? ' If you signed in before, sign in again first to delete your account as well.' : ''}`);
+  if (!ok) return;
+  const btn = document.getElementById('wipeBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Deleting…'; }
+  try {
+    if (u) await cloud.deleteAccount();
+    await db.clearAll();
+    const keep = pref('bgReady', false);
+    Object.keys(localStorage).filter(k => k.startsWith('ww_')).forEach(k => localStorage.removeItem(k));
+    if (keep) setPref('bgReady', true);
+    toast('Everything has been deleted');
+    setTimeout(() => { history.replaceState(null, '', location.pathname); location.reload(); }, 1500);
+  } catch (e) {
+    console.error(e);
+    const msg = {
+      'auth/popup-blocked': 'Your phone blocked the Google window. Sign out, sign in again, then delete straight away.',
+      'auth/popup-closed-by-user': 'Nothing was deleted, because the Google window was closed.',
+      'auth/cancelled-popup-request': 'Nothing was deleted, because the Google window was closed.',
+      'auth/user-mismatch': 'Nothing was deleted. Choose the same Google account you are signed in with.',
+      'auth/requires-recent-login': 'Sign out, sign in again, then delete straight away.'
+    }[e.code] || 'Deletion did not finish. Check your internet connection and try again.';
+    toast(msg, 6000);
+    if (btn) { btn.disabled = false; btn.textContent = u ? 'Delete my account and data' : 'Delete everything on this phone'; }
+  }
+}
+
 // ---------- Sync ----------
 async function syncNow(manual) {
-  if (!cloud.user) return;
+  if (!cloud.user || cloud.deleting) return;
   try {
     if (manual) toast('Syncing…');
     await mergeCol('items', await db.allItems(), r => db.putItem(r));
@@ -852,6 +911,7 @@ function renderSignIn() {
       <button class="btn primary block" id="gIn">Sign in with Google</button>
       <button class="btn ghost block" id="skip">Continue without signing in</button>
       <p class="small muted">Signing in keeps your item details safe if you change phones. Photos stay on this phone.</p>
+      <p class="small"><a href="get.html">What WearWise does and how to install it</a><br><a href="privacy.html">Privacy policy</a></p>
     </div>`;
   document.getElementById('gIn').onclick = async () => { try { await cloud.signIn(); } catch (e) { toast(e.message, 4000); } };
   document.getElementById('skip').onclick = () => { setPref('skipSignIn', true); enterApp(); };

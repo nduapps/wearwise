@@ -4,7 +4,11 @@ import { firebaseConfig } from './firebase-config.js';
 const V = '13.5.1';
 const BASE = `https://www.gstatic.com/firebasejs/${V}`;
 
+// Every collection WearWise syncs. Deleting an account must clear all of them.
+export const COLLECTIONS = ['items', 'wearLogs', 'outfits', 'feedback', 'plans', 'trips'];
+
 export const cloud = {
+  deleting: false,
   configured: !!(firebaseConfig && firebaseConfig.apiKey),
   ready: false,
   user: null,
@@ -66,6 +70,37 @@ export const cloud = {
     if (this._fb) await this._fb.authMod.signOut(this._fb.auth);
   },
 
+  // Permanently deletes the synced records, then the account itself.
+  async deleteAccount() {
+    if (!this._fb || !this.user) throw new Error('Sign in first, then try again.');
+    const { authMod, fsMod, auth, fs } = this._fb;
+    const me = auth.currentUser;
+    // Google only allows deletion soon after signing in, so confirm the account first if needed.
+    const age = Date.now() - Date.parse(me.metadata.lastSignInTime || 0);
+    if (!(age < 4 * 60000)) {
+      const provider = new authMod.GoogleAuthProvider();
+      provider.setCustomParameters({ login_hint: me.email || '' });
+      await authMod.reauthenticateWithPopup(me, provider);
+    }
+    this.deleting = true;
+    try {
+      for (const name of COLLECTIONS) {
+        const snap = await fsMod.getDocsFromServer(this._col(name));
+        for (let i = 0; i < snap.docs.length; i += 400) {
+          const batch = fsMod.writeBatch(fs);
+          snap.docs.slice(i, i + 400).forEach(d => batch.delete(d.ref));
+          await batch.commit();
+        }
+      }
+      await authMod.deleteUser(me);
+      // Clear the copy Firebase keeps on this phone. The account is already gone, so a failure here is harmless.
+      try { await fsMod.terminate(fs); await fsMod.clearIndexedDbPersistence(fs); } catch (e) { console.warn('cache', e); }
+    } catch (e) {
+      this.deleting = false;
+      throw e;
+    }
+  },
+
   _col(name) {
     const { fsMod, fs } = this._fb;
     return fsMod.collection(fs, 'users', this.user.uid, name);
@@ -73,7 +108,7 @@ export const cloud = {
 
   // Push one text record (never photos). Collections: items, wearLogs.
   async pushDoc(colName, obj) {
-    if (!this._fb || !this.user) return;
+    if (!this._fb || !this.user || this.deleting) return;
     const { fsMod } = this._fb;
     const clean = JSON.parse(JSON.stringify(obj));
     fsMod.setDoc(fsMod.doc(this._col(colName), obj.id), clean).catch(e => console.warn('sync', e));
