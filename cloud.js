@@ -5,7 +5,7 @@ const V = '13.5.1';
 const BASE = `https://www.gstatic.com/firebasejs/${V}`;
 
 // Every collection WearWise syncs. Deleting an account must clear all of them.
-export const COLLECTIONS = ['items', 'wearLogs', 'outfits', 'feedback', 'plans', 'trips', 'settings'];
+export const COLLECTIONS = ['items', 'wearLogs', 'outfits', 'feedback', 'plans', 'trips', 'settings', 'wishlist'];
 
 export const cloud = {
   deleting: false,

@@ -348,3 +348,19 @@ ul.plain li { margin: .25rem 0; }
 #lgForm .chips.scroll { margin-bottom: 12px; }
 .savebar .link { justify-self: center; min-height: 36px; }
 .sheet { max-height: 90vh; overflow: auto; }
+
+/* Should I buy this?, wishlist and repeat warning (4.4.0) */
+.ckphoto { margin: 0 auto 12px; }
+.ckphoto .preview-canvas { max-height: 150px; width: auto; margin: 0 auto; }
+#ckBar { position: static; background: none; }
+.verdict { border-left: 5px solid var(--accent, #c98a3d); }
+.verdict.good { border-left-color: #2f7d4f; }
+.verdict h2 { margin-bottom: 4px; }
+.wishrow { display: flex; align-items: center; gap: 12px; min-height: 64px; padding: 8px 0; text-decoration: none; color: var(--ink); border-bottom: 1px solid var(--line); }
+.wishrow:last-child { border-bottom: 0; }
+.wishrow .ph { width: 52px; height: 52px; border-radius: 10px; background: #f1ece4 center / contain no-repeat; flex: none; }
+.wishrow > span:nth-child(2) { flex: 1; min-width: 0; }
+.wishrow b, .wishrow small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seen { background: #f6e7d6; border-radius: 10px; padding: 8px 12px; margin: 8px 0; font-size: .92rem; }
+.plans { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.plans th, .plans td { text-align: left; padding: 8px 6px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }

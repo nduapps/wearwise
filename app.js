@@ -5,9 +5,11 @@ import {
   loadImageFile, removeBackground, applyEdits, compress, detectColours,
   COLOURS, COLOUR_HEX, MAX_SAVE, THUMB
 } from './image.js';
-import { suggest, pickDistinct, mainOf, alternatives, comboKey, OPTION_LIST, SAME_AS } from './suggest.js';
+import { suggest, pickDistinct, mainOf, alternatives, comboKey, OPTION_LIST, SAME_AS, sameOccasion } from './suggest.js';
+import { buyCheck, seenBefore } from './buy.js';
+import { PREMIUM } from './plan.js';
 
-export const APP_VERSION = '4.3.0';
+export const APP_VERSION = '4.4.0';
 
 // ---------- Reference lists ----------
 const CATEGORIES = [
@@ -40,6 +42,7 @@ const state = {
   outfits: [],
   feedback: [],
   sugg: null,
+  wishes: [],
   skipPlan: false,       // true once the person moves past today's planned outfit
   moreToday: false,
   open: {},              // which folded sections are open, so a redraw keeps them
@@ -298,7 +301,10 @@ const routes = {
   trips: renderTrips,
   trip: renderTrip,
   settings: renderSettings,
-  options: renderOptions
+  options: renderOptions,
+  buy: renderBuy,
+  check: renderCheck,
+  wish: renderWish
 };
 
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
@@ -306,18 +312,19 @@ function go(hash) { if (location.hash === hash) route(); else location.hash = ha
 async function route() {
   const [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'today').split('/');
   const fn = routes[name] || renderToday;
-  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today', planner: 'calendar', plan: 'calendar', trips: 'calendar', trip: 'calendar', insights: 'wardrobe', options: '' }[name] || name)));
+  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today', planner: 'calendar', plan: 'calendar', trips: 'calendar', trip: 'calendar', insights: 'wardrobe', buy: 'add', check: 'add', wish: 'add', options: '' }[name] || name)));
   window.scrollTo(0, 0);
   try { await fn(...args); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
 }
 window.addEventListener('hashchange', route);
+if (new URLSearchParams(location.search).get('app') === 'android') setPref('androidApp', true);
 
 // ---------- Today ----------
 async function renderToday() {
   const toTag = state.items.filter(i => i.needsTagging && i.status !== 'retired').length;
   const laundry = state.items.filter(i => i.status === 'laundry').length;
   const today = todayStr();
-  const todays = logsOn(today);
+  const todays = logsOn(today), noPlace = todays.filter(l => !l.place).pop();
   const name = cloud.user?.name ? ', ' + esc(cap(cloud.user.name.split(' ')[0])) : '';
   $view.innerHTML = `
     <section class="hero">
@@ -327,6 +334,7 @@ async function renderToday() {
     ${installBanner()}
     ${reminderDue() ? '<div class="card banner"><b>What did you wear today?</b><a class="btn primary sm" href="#/log/new">Add it</a></div>' : ''}
     ${todays.length ? `<div class="card"><div class="title-row"><h2>You’re wearing</h2><a class="small" href="#/day/${today}">View day</a></div>${todays.map(logSummaryHtml).join('')}
+      ${noPlace ? '<button class="link small" id="addPlace">Add where you are going</button>' : ''}
       ${state.moreToday ? '' : '<button class="btn ghost block" id="moreToday">Dress for something else</button>'}</div>` : ''}
     ${!todays.length || state.moreToday ? '<div id="suggestBox"></div>' : ''}
     ${toTag || laundry ? `<div class="card rows">
@@ -337,6 +345,7 @@ async function renderToday() {
     const tag = a.dataset.quick === 'totag';
     state.filters = { ...state.filters, q: '', colour: '', formality: '', slot: tag ? 'totag' : 'all', status: tag ? 'active' : 'laundry' };
   }));
+  document.getElementById('addPlace')?.addEventListener('click', () => placeSheet(noPlace));
   document.getElementById('moreToday')?.addEventListener('click', () => { state.moreToday = true; renderToday(); });
   fillThumbs($view);
   bindInstall();
@@ -485,7 +494,8 @@ async function renderAddStart() {
     <div class="bigbtns">
       <button class="big" id="camBtn"><span class="ico">📷</span>Take a photo</button>
       <button class="big" id="galBtn"><span class="ico">🖼️</span>Choose photos<small>Pick one, or several to tag later</small></button>
-    </div>`;
+    </div>
+    <a class="card fold linkrow mt" href="#/buy"><span><b>Should I buy this?</b><small class="muted">${state.wishes.length ? `Check something in a shop · Wishlist (${state.wishes.length})` : 'Check something in a shop before you pay'}</small></span></a>`;
   document.getElementById('camBtn').onclick = () => pickFiles(false, true).then(f => f[0] && startDraft(f[0]));
   document.getElementById('galBtn').onclick = () => pickFiles(true).then(f => f.length > 1 ? bulkImport(f) : f[0] && startDraft(f[0]));
 }
@@ -637,6 +647,51 @@ function renderQuickTags() {
   auto.innerHTML = chip('colours', (it.colours || []).map(cap).join(', ') || 'Add a colour', COLOUR_HEX[(it.colours || [])[0]])
     + chip('formality', FORMALITY[it.formality] || 'How formal') + chip('weather', (it.weather || []).join(', ') || 'Any weather')
     + ((it.occasions || []).length ? chip('occasions', 'Only for ' + it.occasions.join(', ')) : '');
+  if (document.getElementById('buyResult')) { clearTimeout(renderBuyResult._t); renderBuyResult._t = setTimeout(renderBuyResult, 30); }
+}
+
+// The tag buttons shared by the item form and "Should I buy this?".
+function bindTagForm(d) {
+  const it = d.item;
+  document.getElementById('catQuick').addEventListener('click', e => {
+    if (e.target.closest('[data-more]')) { state.allCats = !state.allCats; renderQuickTags(); }
+  });
+  document.getElementById('autoTags').onclick = e => {
+    const b = e.target.closest('[data-goto]'); if (!b) return;
+    document.getElementById('moreTags').open = true;
+    document.querySelector(`.chips[data-for="${b.dataset.goto}"]`).closest('.field').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+  // chips
+  document.getElementById('form').addEventListener('click', e => {
+    const b = e.target.closest('.chip[data-group]');
+    if (!b) return;
+    const key = b.dataset.group, v = b.dataset.v;
+    const [, multi] = GROUPS[key]();
+    if (multi) {
+      const arr = it[key] || (it[key] = []);
+      const i = arr.indexOf(v);
+      if (i >= 0) arr.splice(i, 1); else arr.push(v);
+      if (key === 'colours') d.coloursTouched = true;
+    } else {
+      if (key === 'formality') d.formalityTouched = true;
+      it[key] = key === 'formality' ? Number(v) : (String(it[key]) === v && key !== 'status' ? '' : v);
+      if (key === 'category') {
+        it.slot = SLOT_OF[it.category] || '';
+        suggestDefaults(it, d);
+        state.allCats = false; state.open.moreTags = false;
+      }
+    }
+    renderChipGroup(key);
+    if (key === 'category') { renderChipGroup('formality'); renderChipGroup('occasions'); renderChipGroup('weather'); }
+  });
+
+  document.getElementById('addOcc').onclick = () => {
+    const name = window.prompt('New occasion name');
+    if (!name || !name.trim()) return;
+    const added = addOption(name);
+    if (!(it.occasions ||= []).includes(added)) it.occasions.push(added);
+    renderChipGroup('occasions');
+  };
 }
 
 async function renderEditor() {
@@ -685,14 +740,7 @@ async function renderEditor() {
       </div>
     </form>`;
 
-  document.getElementById('catQuick').addEventListener('click', e => {
-    if (e.target.closest('[data-more]')) { state.allCats = !state.allCats; renderQuickTags(); }
-  });
-  document.getElementById('autoTags').onclick = e => {
-    const b = e.target.closest('[data-goto]'); if (!b) return;
-    document.getElementById('moreTags').open = true;
-    document.querySelector(`.chips[data-for="${b.dataset.goto}"]`).closest('.field').scrollIntoView({ behavior: 'smooth', block: 'center' });
-  };
+  bindTagForm(d);
   Object.keys(GROUPS).forEach(renderChipGroup);
 
   // existing photo preview
@@ -735,38 +783,6 @@ async function renderEditor() {
     if (d.busy) updateBgUi('Removing background…');
   }
 
-  // chips
-  document.getElementById('form').addEventListener('click', e => {
-    const b = e.target.closest('.chip[data-group]');
-    if (!b) return;
-    const key = b.dataset.group, v = b.dataset.v;
-    const [, multi] = GROUPS[key]();
-    if (multi) {
-      const arr = it[key] || (it[key] = []);
-      const i = arr.indexOf(v);
-      if (i >= 0) arr.splice(i, 1); else arr.push(v);
-      if (key === 'colours') d.coloursTouched = true;
-    } else {
-      if (key === 'formality') d.formalityTouched = true;
-      it[key] = key === 'formality' ? Number(v) : (String(it[key]) === v && key !== 'status' ? '' : v);
-      if (key === 'category') {
-        it.slot = SLOT_OF[it.category] || '';
-        suggestDefaults(it, d);
-        state.allCats = false; state.open.moreTags = false;
-      }
-    }
-    renderChipGroup(key);
-    if (key === 'category') { renderChipGroup('formality'); renderChipGroup('occasions'); renderChipGroup('weather'); }
-  });
-
-  document.getElementById('addOcc').onclick = () => {
-    const name = window.prompt('New occasion name');
-    if (!name || !name.trim()) return;
-    const added = addOption(name);
-    if (!(it.occasions ||= []).includes(added)) it.occasions.push(added);
-    renderChipGroup('occasions');
-  };
-
   document.getElementById('cancelBtn').onclick = async () => {
     if (d.isNew && !(await confirmSheet('Discard this item?', 'The photo and tags will not be saved.', 'Discard', true))) return;
     const back = d.isNew ? '#/add' : `#/item/${it.id}`;
@@ -796,6 +812,7 @@ async function renderEditor() {
         it.hasCutout = !!(d.useCut && d.cut);
       }
       await saveItem(it);
+      if (d.wishId) await removeWish(d.wishId);
       toast(d.isNew ? 'Item saved' : 'Changes saved');
       state.draft = null;
       if (next) pickFiles(false, true).then(f => f[0] ? startDraft(f[0]) : go('#/add'));
@@ -809,6 +826,222 @@ async function renderEditor() {
   form.onsubmit = e => { e.preventDefault(); doSave(false); };
   const sn = document.getElementById('saveNext');
   if (sn) sn.onclick = () => doSave(true);
+}
+
+// ---------- Should I buy this? and wishlist ----------
+const isAndroidApp = () => pref('androidApp', false);
+const limited = () => PREMIUM.on && !isAndroidApp();
+const checksUsed = () => { const c = pref('buyChecks', {}); return c.m === todayStr().slice(0, 7) ? c.n : 0; };
+const limitNote = text => menuSheet('Free plan limit', text, [['Compare Free and Premium', () => { state.open.sPlan = true; go('#/settings'); }]]);
+
+// The wishlist is one record on the phone, so older versions of the app are not disturbed by it.
+async function putWishLocal(w) {
+  const all = ((await db.getMeta('wishlist')) || []).filter(x => x.id !== w.id);
+  await db.setMeta('wishlist', [...all, w]);
+  if (w.deleted) { await db.deletePhoto('w_' + w.id); dropThumb('w_' + w.id); }
+}
+async function putWish(w) {
+  w.updatedAt = new Date().toISOString();
+  await putWishLocal(w); cloud.pushDoc('wishlist', w); await loadP3();
+}
+const removeWish = id => putWish({ id, deleted: true });
+
+const checkCache = new WeakMap(); // forgotten by itself when the wardrobe changes
+function checkItem(it) {
+  if (!checkCache.has(state.items)) checkCache.set(state.items, new Map());
+  const c = checkCache.get(state.items), occ = optionsOn();
+  const key = JSON.stringify([it.id, it.category, it.formality, it.colours, it.occasions, it.pattern, it.fabric, occ]);
+  if (!c.has(key)) c.set(key, buyCheck(it, state.items, occ, todayStr()));
+  return c.get(key);
+}
+
+function renderBuy() {
+  $view.innerHTML = `
+    <a class="back" href="#/add">‹ Add clothes</a>
+    <h1>Should I buy this?</h1>
+    <p class="muted">Use a photo of something you are thinking of buying. WearWise checks it against your own clothes.</p>
+    <div class="two mt">
+      <button class="big" id="byCam"><span class="ico">📷</span>Take a photo</button>
+      <button class="big" id="byGal"><span class="ico">🖼️</span>Choose from gallery</button>
+    </div>
+    ${limited() ? `<p class="small muted center">${Math.max(0, PREMIUM.freeChecks - checksUsed())} of ${PREMIUM.freeChecks} free checks left this month</p>` : ''}
+    ${state.wishes.length ? '<div class="card mt"><h2>Wishlist</h2><div id="wishRows"></div></div>' : ''}`;
+  const start = cam => {
+    if (limited() && checksUsed() >= PREMIUM.freeChecks) { limitNote(`You have used your ${PREMIUM.freeChecks} checks for this month. Premium has no limit.`); return; }
+    pickFiles(false, cam).then(async f => {
+      if (!f[0]) return;
+      toast('Opening photo…');
+      const source = await loadImageFile(f[0]);
+      state.allCats = false; state.open.moreTags = false;
+      state.draft = { item: blankItem(), isNew: true, source, cut: null, useCut: false, rotation: 0, crop: { top: 0, bottom: 0, left: 0, right: 0 },
+        photoChanged: true, coloursTouched: false, busy: false, check: true };
+      go('#/check');
+    });
+  };
+  document.getElementById('byCam').onclick = () => start(true);
+  document.getElementById('byGal').onclick = () => start(false);
+  renderWishRows();
+}
+
+async function renderWishRows() {
+  const box = document.getElementById('wishRows');
+  if (!box) return;
+  const draw = rows => {
+    box.innerHTML = rows.map(({ w, r }, i) => `<a class="wishrow" href="#/wish/${w.id}"><div class="ph" data-key="${esc(w.photoKey || '')}"></div>
+      <span><b>${esc(itemName(w))}</b><small class="muted">${r ? (r.count ? `Makes ${r.count} outfit${r.count === 1 ? '' : 's'}` : 'No outfits yet') : 'Checking…'}${w.cost ? ' · ' + naira(w.cost) : ''}</small></span>
+      ${r && i === 0 && rows.length > 1 && r.count && !limited() ? '<span class="tag">Best next buy</span>' : '<span class="muted">›</span>'}</a>`).join('');
+    fillThumbs(box);
+  };
+  draw(state.wishes.map(w => ({ w })));
+  const rows = [];
+  for (const w of state.wishes) {
+    await new Promise(r => setTimeout(r)); // keeps the screen responsive
+    if (!box.isConnected) return;
+    rows.push({ w, r: checkItem(w) });
+  }
+  // Premium: the one that adds most to the wardrobe comes first.
+  const value = r => r.count / (1 + r.similar.length);
+  if (!limited()) rows.sort((a, b) => value(b.r) - value(a.r));
+  draw(rows);
+}
+
+async function renderWish(id) {
+  const w = state.wishes.find(x => x.id === id);
+  if (!w) { go('#/buy'); return; }
+  if (state.draft?.wishId !== id || !state.draft.check) {
+    state.allCats = false; state.open.moreTags = false;
+    state.draft = { item: { ...w, colours: [...(w.colours || [])], weather: [...(w.weather || [])], occasions: [...(w.occasions || [])] }, isNew: true, source: null, cut: null, useCut: false,
+      rotation: 0, crop: { top: 0, bottom: 0, left: 0, right: 0 }, photoChanged: false, coloursTouched: true, formalityTouched: true, busy: false, check: true, counted: true, wishId: id };
+  }
+  return renderCheck();
+}
+
+async function renderCheck() {
+  const d = state.draft;
+  if (!d?.check) { go('#/buy'); return; }
+  const it = d.item;
+  $view.innerHTML = `
+    <div class="title-row"><a class="back" href="#/buy">‹ Should I buy this?</a>${d.wishId ? '<button class="ico-btn" id="ckMenu" aria-label="More choices">⋯</button>' : ''}</div>
+    <div id="preview" class="preview ckphoto"></div>
+    <form id="form" class="form" autocomplete="off">
+      <div class="card"><b>What is it?</b><div class="chips mt8" id="catQuick"></div><div class="chips mt8" data-for="category" hidden></div></div>
+      <div id="buyResult"></div>
+      <div class="card" id="ckTags" hidden><b>Filled in for you</b><div class="chips mt8" id="autoTags"></div><p class="small muted mt8">Tap any of these to change it.</p></div>
+      <details class="more" id="moreTags" data-fold="moreTags" hidden><summary>More details</summary>
+        <div class="field"><span>Colours <span class="muted small">(the first one chosen is the main colour)</span></span><div class="chips" data-for="colours"></div></div>
+        <div class="field"><span>How formal</span><div class="chips" data-for="formality"></div></div>
+        <div class="field"><span>Weather</span><div class="chips" data-for="weather"></div></div>
+        <div class="field"><span>Wear it only for <span class="muted small">(leave empty for anything that suits)</span></span><div class="chips" data-for="occasions"></div>
+          <button type="button" class="link small" id="addOcc">+ Add your own</button></div>
+        <label class="field">Name <span class="muted small">(filled in if blank)</span><input name="name" value="${esc(it.name)}" placeholder="e.g. Navy wool jacket"></label>
+        <label class="field">Price (₦)<input name="cost" type="number" inputmode="numeric" min="0" step="1" value="${it.cost ?? ''}"></label>
+      </details>
+      <div class="savebar" id="ckBar" hidden>
+        <button type="submit" class="btn primary block" id="ckWish">${d.wishId ? 'Save changes' : 'Add to wishlist'}</button>
+        <button type="button" class="link small" id="ckBought">I bought it</button>
+      </div>
+    </form>`;
+  document.getElementById('toast').classList.remove('show');
+  bindTagForm(d);
+  Object.keys(GROUPS).forEach(renderChipGroup);
+  if (d.source) refreshPreview();
+  else {
+    const url = await photoUrl(it.photoKey);
+    const box = document.getElementById('preview');
+    if (box) box.innerHTML = url ? `<img class="preview-canvas" src="${url}" alt="">` : '';
+  }
+  const read = () => {
+    const fd = new FormData(document.getElementById('form')), cost = fd.get('cost');
+    it.name = (fd.get('name') || '').trim();
+    it.cost = cost ? Math.max(0, Number(cost)) : null;
+  };
+  document.getElementById('form').onsubmit = async e => {
+    e.preventDefault(); read();
+    if (!d.wishId && limited() && state.wishes.length >= PREMIUM.freeWishes) { limitNote(`The free wishlist holds ${PREMIUM.freeWishes} items. Premium has no limit.`); return; }
+    const btn = document.getElementById('ckWish'); btn.disabled = true;
+    try {
+      const w = { ...it };
+      if (d.source) {
+        w.photoKey = 'w_' + it.id;
+        const c = currentCanvas(d);
+        await db.putPhoto({ key: w.photoKey, blob: await compress(c, MAX_SAVE), thumb: await compress(c, THUMB) });
+        dropThumb(w.photoKey);
+      }
+      await putWish(w);
+      askPersistentStorage();
+      toast(d.wishId ? 'Changes saved' : 'Added to your wishlist');
+      state.draft = null; go('#/buy');
+    } catch (err) { console.error(err); toast('Could not save: ' + err.message, 4000); btn.disabled = false; }
+  };
+  // Bought: carry everything over to the normal form, so it only needs saving.
+  document.getElementById('ckBought').onclick = async () => {
+    read();
+    if (!d.source && it.photoKey) {
+      const rec = await db.getPhoto(it.photoKey);
+      if (rec) d.source = await loadImageFile(rec.blob);
+    }
+    Object.assign(it, { photoKey: '', status: 'clean', purchaseDate: todayStr(), createdAt: new Date().toISOString() });
+    d.check = false; d.photoChanged = !!d.source;
+    go('#/editor');
+  };
+  const m = document.getElementById('ckMenu');
+  if (m) m.onclick = () => menuSheet(itemName(it), '', [['Remove from wishlist', async () => {
+    await removeWish(d.wishId); state.draft = null; toast('Removed'); go('#/buy');
+  }, true]]);
+}
+
+function renderBuyResult() {
+  const d = state.draft, box = document.getElementById('buyResult');
+  if (!box || !d?.check) return;
+  const it = d.item, ready = !!it.category;
+  ['ckTags', 'moreTags', 'ckBar'].forEach(id => { document.getElementById(id).hidden = !ready; });
+  if (!ready) { box.innerHTML = ''; return; }
+  if (!d.counted) { d.counted = true; setPref('buyChecks', { m: todayStr().slice(0, 7), n: checksUsed() + 1 }); }
+  const r = checkItem(it);
+  const row = list => `<div class="minirow">${list.slice(0, 5).map(i => `<div class="mini"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></div>`).join('')}</div>`;
+  box.innerHTML = `<div class="card verdict ${r.verdict === 'Good buy' ? 'good' : ''}"><h2>${esc(r.verdict)}</h2>
+    <p>${esc(r.note)}${r.occasions.length ? ` Best for ${esc(r.occasions.join(', '))}.` : ''}</p>
+    ${r.similar.length ? `<p class="small muted mt8">You already own ${r.similar.length} like it</p>${row(r.similar)}` : ''}
+    ${r.best.length ? `<p class="small muted mt8">Try it with</p>${row(r.best)}` : ''}</div>`;
+  fillThumbs(box);
+}
+
+// ---------- They have seen this ----------
+const pastPlaces = () => [...new Map([...state.logs, ...state.plans].filter(l => l.place).map(l => [l.place.trim().toLowerCase(), l.place.trim()])).values()].slice(0, 30);
+const placeInput = (value, extra = '') => `<input name="place" value="${esc(value || '')}" list="placeList" placeholder="e.g. Office, Ada’s wedding" ${extra}><datalist id="placeList">${pastPlaces().map(p => `<option value="${esc(p)}"></option>`).join('')}</datalist>`;
+function seenHtml(q) {
+  const s = seenBefore({ date: todayStr(), ...q }, state.logs, sameOccasion);
+  return s ? `<p class="seen"><b>They have seen this.</b> You wore it ${esc(s.where)} on ${esc(dayLabel(s.date))}.</p>` : '';
+}
+// Keeps the warning up to date on the screens for choosing and planning an outfit.
+function updateSeen() {
+  const d = state.logDraft, box = document.getElementById('seenBox');
+  if (!d || !box) return;
+  const f = box.closest('form');
+  const html = d.outfit ? '' : seenHtml({ items: d.log.itemIds.map(itemById).filter(Boolean), occasion: d.log.occasion, skipId: d.log.id,
+    place: f.elements.place?.value, date: f.elements.date?.value || d.log.date });
+  // Shown beside the place when one is typed, otherwise under the outfit.
+  const near = f.elements.place?.value.trim() && document.getElementById('seenPlace');
+  box.innerHTML = near ? '' : html;
+  if (document.getElementById('seenPlace')) document.getElementById('seenPlace').innerHTML = near ? html : '';
+}
+function placeSheet(log) {
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap';
+  el.innerHTML = `<form class="sheet form" role="dialog" aria-modal="true"><h3>Where are you going?</h3>
+    <p class="small muted">WearWise will tell you if you wore the same outfit there before.</p>
+    <label class="field">Place or event${placeInput('')}</label><div id="plSeen"></div>
+    <button class="btn primary block">Save</button><button type="button" class="btn ghost block" data-close>Close</button></form>`;
+  const form = el.querySelector('form'), input = form.elements.place;
+  input.oninput = () => { el.querySelector('#plSeen').innerHTML = input.value.trim() ? seenHtml({ items: log.itemIds.map(itemById).filter(Boolean), place: input.value, date: log.date, skipId: log.id }) : ''; };
+  el.addEventListener('click', e => { if (e.target === el || e.target.closest('[data-close]')) el.remove(); });
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const place = input.value.trim(); el.remove();
+    if (!place) return;
+    await saveLog({ ...log, place }); toast('Place saved'); renderToday();
+  };
+  document.body.appendChild(el);
 }
 
 // Sensible starting tags when a category is chosen (only fills empty fields).
@@ -928,6 +1161,14 @@ async function renderSettings() {
     ${fold('sPho', 'Photos', pref('autoBg', true) ? 'Backgrounds removed automatically' : 'Backgrounds kept', `<label class="toggle"><input type="checkbox" id="autoBg" ${pref('autoBg', true) ? 'checked' : ''}> Remove backgrounds automatically</label>
       <p class="muted small">${pref('bgReady', false) ? 'Background tool is downloaded and works offline.' : 'The background tool downloads once (about 40 MB) the first time you use it.'}</p>
       ${!pref('bgReady', false) ? '<button class="btn ghost sm" id="dlBg">Download it now (Wi-Fi)</button>' : ''}`)}
+    ${isAndroidApp() ? '' : fold('sPlan', 'Free and Premium', PREMIUM.on ? 'You are on the free plan' : 'Everything is free for now', `
+      <table class="plans"><thead><tr><th></th><th>Free</th><th>Premium</th></tr></thead><tbody>
+        <tr><td>Clothes, outfit ideas, calendar and trips</td><td>No limit</td><td>No limit</td></tr>
+        <tr><td>They have seen this</td><td>Yes</td><td>Yes</td></tr>
+        <tr><td>Should I buy this?</td><td>${PREMIUM.freeChecks} a month</td><td>No limit</td></tr>
+        <tr><td>Wishlist</td><td>${PREMIUM.freeWishes} items</td><td>No limit</td></tr>
+        <tr><td>Best next buy</td><td>No</td><td>Yes</td></tr></tbody></table>
+      <p class="small muted">${PREMIUM.on ? 'Premium is coming soon.' : 'Premium is not on sale yet, so you can use everything without limits.'}</p>`)}
     ${fold('sApp', 'About WearWise', `Version ${APP_VERSION}`, `${!isStandalone() && state.installEvent ? '<button class="btn primary sm" id="installBtn">Install on home screen</button>' : ''}
       ${!isStandalone() && !state.installEvent && isIOS() ? '<p class="small">To install: tap Share in Safari, then “Add to Home Screen”.</p>' : ''}
       ${isStandalone() ? '<p class="small">Installed on this device.</p>' : ''}
@@ -1022,6 +1263,7 @@ async function syncNow(manual) {
     await mergeCol('outfits', await db.all('outfits'), r => db.put('outfits', r));
     await mergeCol('feedback', await db.all('feedback'), r => db.put('feedback', r));
     await mergeCol('plans', await db.all('plans'), r => db.put('plans', r));
+    await mergeCol('wishlist', (await db.getMeta('wishlist')) || [], putWishLocal);
     await mergeCol('trips', await db.all('trips'), r => db.put('trips', r));
     await loadP4();
     await loadP3();
@@ -1219,14 +1461,14 @@ async function renderLog(arg, arg2) {
         ${occasions.map(o => `<button type="button" class="chip ${log.occasion === o ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}
       </div>
       <div class="card"><b>Outfit <span class="muted small" id="selCount"></span></b>
-        <div id="selected" class="minirow sel"></div>
+        <div id="selected" class="minirow sel"></div><div id="seenBox"></div>
         ${d.isNew && forToday ? '<button type="button" class="btn ghost block" id="lgFill">Fill the rest for me</button>' : ''}
       </div>
       ${chips.length && !d.outfit ? `<details class="more"><summary>Use a saved or past outfit</summary><div class="chips" id="copyRow">${chips.join('')}</div>
         ${state.outfits.length ? '<p><a class="small" href="#/outfits">See all saved outfits</a></p>' : ''}</details>` : ''}
       ${d.outfit ? '' : `<details class="more" ${log.place || log.note || log.lookPhotoKey ? 'open' : ''}><summary>Date, place, note and photo</summary>
         <label class="field">Date<input type="date" name="date" value="${esc(log.date)}" max="${todayStr()}"></label>
-        <label class="field">Place or event<input name="place" value="${esc(log.place)}" placeholder="e.g. Office, Ada’s wedding"></label>
+        <label class="field">Place or event${placeInput(log.place)}</label><div id="seenPlace"></div>
         <label class="field">Note<input name="note" value="${esc(log.note)}" placeholder="e.g. Received compliments"></label>
         <div class="field"><span>Full-look photo</span><div id="lookBox"></div></div>
       </details>`}
@@ -1260,6 +1502,7 @@ async function renderLog(arg, arg2) {
     const b = e.target.closest('[data-occ]'); if (!b) return;
     log.occasion = log.occasion === b.dataset.occ ? '' : b.dataset.occ;
     document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === log.occasion));
+    updateSeen();
   };
   document.getElementById('copyRow')?.addEventListener('click', e => {
     const ob = e.target.closest('[data-outfit]');
@@ -1277,6 +1520,7 @@ async function renderLog(arg, arg2) {
     if (!log.occasion) {
       log.occasion = src.occasion;
       document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === log.occasion));
+    updateSeen();
     }
     renderSelected(); renderPicker();
     toast('Outfit copied. Change it if you need to.');
@@ -1332,6 +1576,7 @@ async function renderLog(arg, arg2) {
 function renderSelected() {
   const d = state.logDraft, box = document.getElementById('selected');
   if (!d || !box) return;
+  updateSeen();
   const its = d.log.itemIds.map(itemById).filter(Boolean);
   document.getElementById('selCount').textContent = its.length ? `(${its.length} chosen)` : '';
   box.innerHTML = its.length
@@ -1342,6 +1587,7 @@ function renderSelected() {
     d.log.itemIds = d.log.itemIds.filter(id => id !== b.dataset.rm);
     renderSelected(); renderPicker();
   };
+  box.closest('form').oninput = e => { if (['place', 'date'].includes(e.target.name)) updateSeen(); };
   fillThumbs(box);
 }
 
@@ -1590,6 +1836,7 @@ async function loadP3() {
   state.outfits = (await db.all('outfits')).filter(o => !o.deleted)
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   state.feedback = (await db.all('feedback')).filter(f => !f.deleted);
+  state.wishes = ((await db.getMeta('wishlist')) || []).filter(w => !w.deleted).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 }
 
 // ---------- Weather (Open-Meteo, free, no key) ----------
@@ -1678,6 +1925,7 @@ async function renderSuggestBox() {
           <button class="ico-btn" id="iMenu" aria-label="More choices">⋯</button></div></div>
         <div class="ideagrid ${c.items.length % 2 ? 'odd' : ''}">${c.items.map(it => `<button type="button" data-swap="${it.id}" aria-label="Swap ${esc(itemName(it))}"><div class="ph" data-key="${esc(it.photoKey || '')}"></div><span>${esc(itemName(it))}</span></button>`).join('')}</div>
         <p class="small muted center">Tap an item to swap it</p>
+        ${seenHtml({ items: c.items, occasion: occ, place: c.plan?.place })}
         <button class="btn primary block" id="iWear">Wear this</button>
         ${s.ideas.length > 1 ? '<button class="btn ghost block" id="iNext">Next idea</button>' : ''}
         ${s.shortage && !c.plan ? `<p class="small muted">Note: ${esc(s.shortage)}.</p>` : ''}
@@ -1744,6 +1992,7 @@ async function wearOutfit(itemIds, occasion, plan) {
   log.occasion = occasion || '';
   const match = state.outfits.find(o => comboKey(o.itemIds) === comboKey(itemIds));
   if (match) log.outfitId = match.id;
+  if (plan?.place) log.place = plan.place;
   await saveLog(log);
   if (plan) { plan.done = true; plan.logId = log.id; await putRecord('plans', plan); await loadP4(); }
   state.sugg = null; state.moreToday = false;
@@ -1891,9 +2140,12 @@ function newPlan(date, extra = {}) {
     deleted: false, createdAt: new Date().toISOString(), updatedAt: '', ...extra };
 }
 
-function planSuggestions(date, occasion, excludeMains = new Set()) {
+function planSuggestions(date, occasion, excludeMains = new Set(), place = '') {
   const ctx = { ...suggCtx(occasion), weather: weatherFor(date), today: date };
   const res = suggest(ctx);
+  // Leave out what people at that place have already seen, unless nothing else is left.
+  const fresh = place ? res.outfits.filter(o => !seenBefore({ items: o.items, place, date }, state.logs, sameOccasion)) : [];
+  if (fresh.length) res.outfits = fresh;
   return { list: pickDistinct(res.outfits, 12, excludeMains), all: res.outfits, shortage: res.shortage };
 }
 
@@ -1923,7 +2175,7 @@ function planSummaryHtml(p) {
   const notClean = its.filter(i => i.status !== 'clean').length;
   return `<a class="logsum ${p.done ? 'done' : ''}" href="#/plan/${p.id}">
     <div class="minirow">${its.slice(0, 6).map(i => `<div class="mini"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></div>`).join('')}${its.length > 6 ? `<div class="mini more">+${its.length - 6}</div>` : ''}</div>
-    <div class="small"><b>${esc(p.occasion || 'No occasion')}</b> · ${its.length} item${its.length === 1 ? '' : 's'}${p.done ? ' · ✓ worn' : ''}${notClean && !p.done ? ` · <span class="warn-text">${notClean} not clean</span>` : ''}</div>
+    <div class="small"><b>${esc(p.occasion || 'No occasion')}</b>${p.place ? ' · ' + esc(p.place) : ''} · ${its.length} item${its.length === 1 ? '' : 's'}${p.done ? ' · ✓ worn' : ''}${notClean && !p.done ? ` · <span class="warn-text">${notClean} not clean</span>` : ''}</div>
   </a>`;
 }
 
@@ -1955,9 +2207,10 @@ async function renderPlan(arg, arg2) {
       <div class="field"><div class="chips scroll" id="occChips">
         ${occasions.map(o => `<button type="button" class="chip ${plan.occasion === o ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}
       </div></div>
+      <label class="field">Place or event${placeInput(plan.place)}</label>
       <button type="button" class="btn ghost block" id="plSuggest">Suggest an outfit</button>
       ${state.outfits.length ? `<div class="field mt"><span>Saved outfits</span><div class="chips scroll" id="plSaved">${state.outfits.map(o => `<button type="button" class="chip" data-outfit="${o.id}">★ ${esc(o.name)}</button>`).join('')}</div></div>` : ''}
-      <div class="field mt"><span>Planned items <span class="muted small" id="selCount"></span></span><div id="selected" class="minirow sel"></div></div>
+      <div class="field mt"><span>Planned items <span class="muted small" id="selCount"></span></span><div id="selected" class="minirow sel"></div><div id="seenBox"></div></div>
       <div class="field"><span>Tap items to add or remove</span>
         <input class="search" id="pickQ" type="search" placeholder="Search your wardrobe…" value="${esc(d.q)}">
         <div class="chips scroll" id="pickSlots">${[['all', 'All'], ...SLOTS].map(([v, l]) => `<button type="button" class="chip ${d.slot === v ? 'on' : ''}" data-slot="${v}">${esc(l)}</button>`).join('')}</div>
@@ -1973,11 +2226,13 @@ async function renderPlan(arg, arg2) {
     const b = e.target.closest('[data-occ]'); if (!b) return;
     plan.occasion = plan.occasion === b.dataset.occ ? '' : b.dataset.occ; d.sList = null;
     document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === plan.occasion));
+    updateSeen();
   };
+  document.querySelector('#plForm [name=place]').onchange = e => { plan.place = e.target.value.trim(); d.sList = null; };
   document.querySelector('#plForm [name=date]').onchange = e => { if (e.target.value) { plan.date = e.target.value; d.sList = null; } };
   document.getElementById('plSuggest').onclick = () => {
     if (!plan.occasion) { toast('Choose an occasion first.'); return; }
-    if (!d.sList) { const r = planSuggestions(plan.date, plan.occasion); d.sList = r.list; d.sIdx = -1; d.shortage = r.shortage; }
+    if (!d.sList) { const r = planSuggestions(plan.date, plan.occasion, undefined, plan.place); d.sList = r.list; d.sIdx = -1; d.shortage = r.shortage; }
     if (!d.sList.length) { toast(d.shortage ? `No outfit found: ${d.shortage}` : 'No outfit found for this occasion', 4000); return; }
     d.sIdx = (d.sIdx + 1) % d.sList.length;
     plan.itemIds = d.sList[d.sIdx].items.map(i => i.id);
@@ -2008,6 +2263,7 @@ async function renderPlan(arg, arg2) {
     e.preventDefault();
     if (!plan.itemIds.length) { toast('Choose items or tap Suggest.'); return; }
     if (plan.date < todayStr()) { toast('Choose today or a later date.'); return; }
+    plan.place = e.target.elements.place.value.trim();
     await putRecord('plans', plan); await loadP4();
     if (plan.date === todayStr()) state.skipPlan = false;
     state.logDraft = null; toast('Plan saved');
