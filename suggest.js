@@ -1,6 +1,28 @@
 // WearWise outfit suggestion engine (rule-based, runs on the phone, no paid AI).
 
+// Outfit options anyone can switch on or off. `start` marks the ones that are on for a new user.
+export const OPTION_LIST = [
+  { name: 'Everyday', start: true }, { name: 'Work', start: true }, { name: 'Going out', start: true },
+  { name: 'Formal event', start: true }, { name: 'Exercise', start: true }, { name: 'At home', start: true },
+  { name: 'School or campus' }, { name: 'Worship', hint: 'Church, mosque, temple and others' }, { name: 'Wedding or party' },
+  { name: 'Traditional or cultural' }, { name: 'Date' }, { name: 'Travel' }, { name: 'Interview or meeting' },
+  { name: 'Outdoors' }, { name: 'Uniform or scrubs' }
+];
+// Names used up to version 4.1.0 that mean the same as a new option. Clothes tagged with either name suit both.
+export const SAME_AS = { 'Home': 'At home', 'Church': 'Worship', 'Wedding / owambe': 'Wedding or party', 'Meeting': 'Interview or meeting', 'Casual outing': 'Going out' };
+export const sameOccasion = (a, b) => (SAME_AS[a] || a) === (SAME_AS[b] || b);
+
+const TRADITIONAL = new Set(['Native top', 'Native trousers', 'Native set', 'Kaftan', 'Agbada', 'Senator set']);
+// These need particular clothes, so WearWise does not guess from formality alone.
+const NEEDS_TAG = {
+  'Traditional or cultural': 'tag the clothes you wear for it with “Traditional or cultural” first',
+  'Uniform or scrubs': 'tag your uniform or scrubs with “Uniform or scrubs” first'
+};
+
 export const OCCASION_RANGE = {
+  'Everyday': [1, 3], 'Going out': [2, 4], 'Formal event': [4, 5], 'At home': [1, 2], 'School or campus': [1, 3], 'Worship': [3, 5],
+  'Wedding or party': [3, 5], 'Traditional or cultural': [2, 5], 'Date': [2, 4], 'Interview or meeting': [3, 5], 'Outdoors': [1, 2],
+  'Uniform or scrubs': [1, 5],
   'Wedding / owambe': [4, 5], 'Conference': [3, 5], 'Meeting': [3, 5], 'Work': [3, 5],
   'Clinic': [3, 4], 'Lecture': [3, 4], 'Church': [3, 5], 'Casual outing': [1, 3],
   'Travel': [1, 3], 'Home': [1, 2], 'Exercise': [1, 2]
@@ -33,11 +55,16 @@ export function suggest(ctx) {
 
   // ---- Step 1: filter ----
   const usable = ctx.items.filter(i => i.category && !i.needsTagging && i.status === 'clean' && i.slot);
+  const tagged = i => (i.occasions || []).some(o => sameOccasion(o, occasion));
   const fits = i => {
     const f = Number(i.formality) || 3;
+    if (NEEDS_TAG[occasion] && ['top', 'bottom', 'full'].includes(i.slot) && !tagged(i)) {
+      if (occasion !== 'Traditional or cultural') return false;
+      if (i.slot !== 'bottom' && !TRADITIONAL.has(i.category)) return false;
+    }
     if (f < lo - (i.slot === 'footwear' || i.slot === 'accessory' ? 1 : 0) || f > hi + (i.slot === 'accessory' ? 1 : 0)) return false;
     // An item that lists its occasions is only used for those occasions (shoes and accessories are more flexible).
-    if ((i.occasions || []).length && !i.occasions.includes(occasion) && !['footwear', 'accessory'].includes(i.slot)) return false;
+    if ((i.occasions || []).length && !tagged(i) && !['footwear', 'accessory'].includes(i.slot)) return false;
     if (wc?.hot && (i.fabric === 'Wool' || (i.slot === 'outer' && !['Suit jacket', 'Blazer'].includes(i.category)))) return false;
     return true;
   };
@@ -60,6 +87,7 @@ export function suggest(ctx) {
   const shoes = pick('footwear');
   let shortage = null;
   if (!bases.length) shortage = pool.full.length || pool.top.length ? (pool.bottom.length ? null : 'no clean bottoms (trousers, jeans…) suit this occasion') : 'no clean tops or full outfits suit this occasion';
+  if (!bases.length && NEEDS_TAG[occasion]) shortage = NEEDS_TAG[occasion];
   if (!shortage && !shoes.length) shortage = 'no clean footwear suits this occasion';
   if (shortage && !bases.length) return { outfits: [], shortage, pool };
 
@@ -150,10 +178,10 @@ export function scoreOutfit(items, ctx, lo, hi, wc) {
 
   // Same-audience repeat (10)
   const baseIds = items.filter(i => ['full', 'top', 'bottom'].includes(i.slot)).map(i => i.id);
-  const repeated = (ctx.logs || []).some(l => l.occasion === ctx.occasion && dayDiff(l.date, ctx.today) <= 60 &&
+  const repeated = (ctx.logs || []).some(l => sameOccasion(l.occasion, ctx.occasion) && dayDiff(l.date, ctx.today) <= 60 &&
     baseIds.every(id => l.itemIds.includes(id)));
   const audience = repeated ? 0 : 10;
-  if (repeated) reasons.push(`Worn to ${ctx.occasion} recently`);
+  if (repeated) reasons.push(`Worn for ${ctx.occasion} recently`);
 
   // Weather fit (10)
   let weather = 10;

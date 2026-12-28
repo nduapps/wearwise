@@ -5,9 +5,9 @@ import {
   loadImageFile, removeBackground, applyEdits, compress, detectColours,
   COLOURS, COLOUR_HEX, MAX_SAVE, THUMB
 } from './image.js';
-import { suggest, pickDistinct, mainOf, alternatives, comboKey } from './suggest.js';
+import { suggest, pickDistinct, mainOf, alternatives, comboKey, OPTION_LIST, SAME_AS } from './suggest.js';
 
-export const APP_VERSION = '4.1.0';
+export const APP_VERSION = '4.2.0';
 
 // ---------- Reference lists ----------
 const CATEGORIES = [
@@ -21,7 +21,8 @@ const CATEGORIES = [
 const SLOT_OF = Object.fromEntries(CATEGORIES);
 const SLOTS = [['top', 'Tops'], ['bottom', 'Bottoms'], ['full', 'Full outfits'], ['outer', 'Outer layers'], ['footwear', 'Footwear'], ['accessory', 'Accessories']];
 const FORMALITY = { 1: 'Very casual', 2: 'Casual', 3: 'Smart casual', 4: 'Business', 5: 'Formal / ceremonial' };
-const OCCASIONS = ['Work', 'Clinic', 'Lecture', 'Church', 'Wedding / owambe', 'Conference', 'Meeting', 'Casual outing', 'Travel', 'Home', 'Exercise'];
+// The fixed list up to version 4.1.0. People who used it keep these options.
+const OLD_OCCASIONS = ['Work', 'Clinic', 'Lecture', 'Church', 'Wedding / owambe', 'Conference', 'Meeting', 'Casual outing', 'Travel', 'Home', 'Exercise'];
 const PATTERNS = ['Plain', 'Stripes', 'Checks', 'Print', 'Embroidered'];
 const FABRICS = ['Cotton', 'Linen', 'Wool', 'Polyester', 'Lace', 'Ankara', 'Leather', 'Suede', 'Denim', 'Other'];
 const WEATHER = ['Hot', 'Mild', 'Cool', 'Rain-safe'];
@@ -99,6 +100,136 @@ function dropThumb(key) {
   if (state.thumbs.has(key)) { URL.revokeObjectURL(state.thumbs.get(key)); state.thumbs.delete(key); }
 }
 
+// ---------- Outfit options (what the person dresses for) ----------
+// Saved as { on: names in order, custom: own names, updatedAt, moved }. Null until the first question is answered or skipped.
+const START_OPTIONS = OPTION_LIST.filter(o => o.start).map(o => o.name);
+const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const isListed = name => OPTION_LIST.some(o => o.name === name);
+const optionsOn = () => pref('options', null)?.on || START_OPTIONS;
+const customOptions = () => pref('options', null)?.custom || [];
+// Options to offer on a form: the ones switched on, plus any already used on this record so nothing saved is hidden.
+const optionsWith = (...used) => [...new Set([...optionsOn(), ...used.flat().filter(Boolean)])];
+
+function saveOptions(on, custom, extra = {}) {
+  const rec = { id: 'options', on: [...on], custom: [...custom], updatedAt: new Date().toISOString(), ...extra };
+  setPref('options', rec);
+  cloud.pushDoc('settings', rec);
+  state.sugg = null;
+}
+// Adds a person's own option, or switches on a matching one that already exists. Returns its proper name.
+function addOption(text) {
+  const name = text.trim().replace(/\s+/g, ' ').slice(0, 40);
+  if (!name) return '';
+  const on = optionsOn(), custom = customOptions();
+  const known = [...on, ...custom, ...OPTION_LIST.map(o => o.name)].find(n => sameName(n, name));
+  const final = known || name;
+  saveOptions(on.includes(final) ? on : [...on, final], isListed(final) || custom.includes(final) ? custom : [...custom, final]);
+  return final;
+}
+const hasRecords = () => !!(state.items.length || state.logs.length || state.outfits.length || state.plans.length || state.trips.length);
+
+// People who used an earlier version keep the options they had, in the same order.
+function moveOldOptions() {
+  const on = [...new Set([...OLD_OCCASIONS, ...pref('customOccasions', [])])];
+  saveOptions(on, on.filter(n => !isListed(n)), { moved: true });
+}
+function checkOldOptions() {
+  if (pref('options', null) || pref('newUser', false)) return;
+  let used = hasRecords();
+  try { used = used || Object.keys(localStorage).some(k => k.startsWith('ww_') && k !== 'ww_bgReady'); } catch {}
+  if (used) moveOldOptions(); else setPref('newUser', true);
+}
+
+// Newest choice wins between phones. Two phones that both came from an old version keep each other's own options.
+async function syncOptions() {
+  const remote = (await cloud.pullCol('settings')).find(r => r.id === 'options' && Array.isArray(r.on) && r.on.length);
+  const local = pref('options', null);
+  if (remote && local?.moved && remote.moved) {
+    const add = (a, b) => [...new Set([...(a || []), ...(b || [])])];
+    const on = add(remote.on, local.on), custom = add(remote.custom, local.custom);
+    if (on.length !== remote.on.length) saveOptions(on, custom, { moved: true }); else setPref('options', remote);
+  } else if (remote && (!local || local.moved || (!remote.moved && remote.updatedAt > local.updatedAt))) {
+    setPref('options', { ...remote, custom: [...new Set([...(remote.custom || []), ...(local?.moved ? local.custom : [])])] });
+  }
+  else if (local && (!remote || remote.updatedAt !== local.updatedAt)) cloud.pushDoc('settings', local);
+}
+
+let askingOptions = false;
+function askOptions() {
+  if (askingOptions || pref('options', null) || $app.classList.contains('gate') || !['', '#/today'].includes(location.hash)) return;
+  askingOptions = true;
+  const chosen = new Set(START_OPTIONS);
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap';
+  el.innerHTML = `<div class="sheet tall" role="dialog" aria-modal="true" aria-labelledby="askTitle">
+    <h3 id="askTitle">What do you dress for?</h3>
+    <p class="small muted">Tap to switch on what fits you and switch off the rest. You can change this later in Settings and add your own.</p>
+    <div class="chips" id="askChips">${OPTION_LIST.map(o => `<button type="button" class="chip ${o.start ? 'on' : ''}" aria-pressed="${!!o.start}" data-opt="${esc(o.name)}">${esc(o.name)}</button>`).join('')}</div>
+    <div class="row gap"><button class="btn ghost" data-a="skip">Skip</button><button class="btn primary" data-a="done">Done</button></div></div>`;
+  el.addEventListener('click', e => {
+    const chip = e.target.closest('[data-opt]');
+    if (chip) {
+      const n = chip.dataset.opt, on = !chosen.has(n);
+      if (on) chosen.add(n); else chosen.delete(n);
+      chip.classList.toggle('on', on); chip.setAttribute('aria-pressed', on);
+      return;
+    }
+    const a = e.target.dataset.a;
+    if (!a) return;
+    if (a === 'done' && !chosen.size) { toast('Choose at least one.'); return; }
+    saveOptions(a === 'done' ? OPTION_LIST.map(o => o.name).filter(n => chosen.has(n)) : START_OPTIONS, []);
+    askingOptions = false; el.remove(); route();
+  });
+  document.body.appendChild(el);
+}
+// Called when it is known whether an account already holds this person's options.
+function settleOptions() {
+  if (pref('options', null)) return;
+  const used = [...state.items, ...state.outfits].flatMap(x => x.occasions || []).concat([...state.logs, ...state.plans].map(x => x.occasion || ''));
+  if (used.some(n => OLD_OCCASIONS.includes(n) && !isListed(n))) moveOldOptions(); else askOptions();
+}
+
+function renderOptions() {
+  const on = optionsOn(), custom = customOptions();
+  // Hide a listed option while the older name for the same thing is switched on.
+  const off = [...OPTION_LIST.map(o => o.name).filter(n => !on.some(x => SAME_AS[x] === n)), ...custom].filter(n => !on.includes(n));
+  const hint = n => OPTION_LIST.find(o => o.name === n)?.hint;
+  const label = n => `<label class="toggle grow"><input type="checkbox" data-name="${esc(n)}" ${on.includes(n) ? 'checked' : ''}><span>${esc(n)}${hint(n) ? `<small class="muted">${esc(hint(n))}</small>` : ''}</span></label>`;
+  const del = n => custom.includes(n) ? `<button class="ico-btn" data-del="${esc(n)}" aria-label="Remove ${esc(n)}">×</button>` : '';
+  $view.innerHTML = `
+    <div class="title-row"><a class="back" href="#/settings">‹ Settings</a><a class="btn ghost sm" href="#/today">Today</a></div>
+    <h1>What I dress for</h1>
+    <p class="muted small">WearWise suggests outfits for the options you switch on. Switching one off keeps everything saved under it.</p>
+    <div class="card"><h2>On</h2><div class="optrows">${on.map((n, i) => `<div class="optrow">${label(n)}${del(n)}
+      <button class="ico-btn" data-up="${i}" aria-label="Move ${esc(n)} up" ${i ? '' : 'disabled'}>↑</button>
+      <button class="ico-btn" data-down="${i}" aria-label="Move ${esc(n)} down" ${i < on.length - 1 ? '' : 'disabled'}>↓</button></div>`).join('')}</div></div>
+    ${off.length ? `<div class="card soft"><h2>Off</h2><div class="optrows">${off.map(n => `<div class="optrow">${label(n)}${del(n)}</div>`).join('')}</div></div>` : ''}
+    <form class="card" id="optForm" autocomplete="off"><h2>Add your own</h2>
+      <div class="row gap"><input class="search nomargin" id="optNew" maxlength="40" placeholder="e.g. Clinic, Lecture, Choir" aria-label="Name of your own option"><button class="btn ghost sm" type="submit">Add</button></div></form>`;
+  const redraw = () => { const y = window.scrollY; renderOptions(); window.scrollTo(0, y); };
+  $view.querySelectorAll('[data-name]').forEach(c => c.onchange = () => {
+    const n = c.dataset.name;
+    if (!c.checked && on.length === 1) { c.checked = true; toast('Keep at least one switched on.'); return; }
+    saveOptions(c.checked ? [...on, n] : on.filter(x => x !== n), custom);
+    redraw();
+  });
+  const move = (i, j) => { const list = [...on]; [list[i], list[j]] = [list[j], list[i]]; saveOptions(list, custom); redraw(); };
+  $view.querySelectorAll('[data-up]').forEach(b => b.onclick = () => move(Number(b.dataset.up), Number(b.dataset.up) - 1));
+  $view.querySelectorAll('[data-down]').forEach(b => b.onclick = () => move(Number(b.dataset.down), Number(b.dataset.down) + 1));
+  $view.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    const n = b.dataset.del;
+    if (on.length === 1 && on[0] === n) { toast('Keep at least one switched on.'); return; }
+    if (!(await confirmSheet(`Remove “${n}”?`, 'It leaves your list. Clothes and outfits saved under it are kept.', 'Remove'))) return;
+    saveOptions(on.filter(x => x !== n), custom.filter(x => x !== n)); redraw();
+  });
+  document.getElementById('optForm').onsubmit = e => {
+    e.preventDefault();
+    const name = addOption(document.getElementById('optNew').value);
+    if (!name) { toast('Type a name first.'); return; }
+    toast(`${name} is on`); redraw();
+  };
+}
+
 async function loadItems() {
   state.sugg = null;
   const all = await db.allItems();
@@ -144,7 +275,8 @@ const routes = {
   plan: renderPlan,
   trips: renderTrips,
   trip: renderTrip,
-  settings: renderSettings
+  settings: renderSettings,
+  options: renderOptions
 };
 
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
@@ -152,7 +284,7 @@ function go(hash) { if (location.hash === hash) route(); else location.hash = ha
 async function route() {
   const [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'today').split('/');
   const fn = routes[name] || renderToday;
-  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today', planner: 'calendar', plan: 'calendar', trips: 'calendar', trip: 'calendar' }[name] || name)));
+  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today', planner: 'calendar', plan: 'calendar', trips: 'calendar', trip: 'calendar', options: '' }[name] || name)));
   window.scrollTo(0, 0);
   try { await fn(...args); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
 }
@@ -470,7 +602,7 @@ function chipGroupHtml(key, options, multi) {
 const GROUPS = {
   category: () => [CATEGORIES.map(([c]) => [c, c]), false],
   formality: () => [Object.entries(FORMALITY).map(([k, v]) => [k, `${k} ${v}`]), false],
-  occasions: () => [OCCASIONS.concat(pref('customOccasions', [])).map(o => [o, o]), true],
+  occasions: () => [optionsWith(state.draft?.item.occasions).map(o => [o, o]), true],
   colours: () => [COLOURS.map(([n]) => [n, cap(n), COLOUR_HEX[n]]), true],
   pattern: () => [PATTERNS.map(p => [p, p]), false],
   fabric: () => [FABRICS.map(p => [p, p]), false],
@@ -603,9 +735,8 @@ async function renderEditor() {
   document.getElementById('addOcc').onclick = () => {
     const name = window.prompt('New occasion name');
     if (!name || !name.trim()) return;
-    const list = pref('customOccasions', []);
-    if (!list.includes(name.trim()) && !OCCASIONS.includes(name.trim())) { list.push(name.trim()); setPref('customOccasions', list); }
-    (it.occasions ||= []).push(name.trim());
+    const added = addOption(name);
+    if (!(it.occasions ||= []).includes(added)) it.occasions.push(added);
     renderChipGroup('occasions');
   };
 
@@ -760,7 +891,7 @@ async function renderSettings() {
       <h2>Account and sync</h2>
       ${!cloud.configured ? '<p class="muted small">Cloud sync is not set up. Everything is saved on this phone only.</p>'
         : u ? `<p>Signed in as <b>${esc(u.name || u.email)}</b><br><span class="muted small">${esc(u.email)}</span></p>
-               <p class="muted small">Item details sync to your account. Photos stay on this phone.</p>
+               <p class="muted small">Item details and outfit options sync to your account. Photos stay on this phone.</p>
                <div class="row gap wrap"><button class="btn ghost sm" id="syncBtn">Sync now</button><button class="btn ghost sm" id="outBtn">Sign out</button></div>`
         : `<p class="muted small">Sign in with Google to keep your item details safe if you change phones.</p>
            <button class="btn primary sm" id="inBtn">Sign in with Google</button>`}
@@ -770,6 +901,11 @@ async function renderSettings() {
       <label class="toggle"><input type="checkbox" id="autoBg" ${pref('autoBg', true) ? 'checked' : ''}> Remove backgrounds automatically</label>
       <p class="muted small">${pref('bgReady', false) ? 'Background tool is downloaded and works offline.' : 'The background tool downloads once (about 40 MB) the first time you use it.'}</p>
       ${!pref('bgReady', false) ? '<button class="btn ghost sm" id="dlBg">Download it now (Wi-Fi)</button>' : ''}
+    </div>
+    <div class="card">
+      <h2>What I dress for</h2>
+      <p class="small">${esc(optionsOn().join(', '))}</p>
+      <a class="btn ghost sm" href="#/options">Change outfit options</a>
     </div>
     ${suggestSettingsHtml()}
     ${reminderSettingsHtml()}
@@ -867,6 +1003,7 @@ async function syncNow(manual) {
   if (!cloud.user || cloud.deleting) return;
   try {
     if (manual) toast('Syncing…');
+    await syncOptions();
     await mergeCol('items', await db.allItems(), r => db.putItem(r));
     await mergeCol('wearLogs', await db.allLogs(), r => db.putLog(r));
     await mergeCol('outfits', await db.all('outfits'), r => db.put('outfits', r));
@@ -880,6 +1017,7 @@ async function syncNow(manual) {
     await recalcWear();
     if (manual) toast('Sync complete');
     route();
+    settleOptions();
   } catch (e) {
     console.warn(e);
     if (manual) toast('Sync failed. Check your connection.', 4000);
@@ -920,6 +1058,8 @@ function renderSignIn() {
 function enterApp() {
   $app.classList.remove('gate');
   route();
+  // Someone signed in may already have options in their account, so that case waits for the sync.
+  if (!cloud.user && (!cloud.configured || cloud.ready)) settleOptions();
 }
 
 // =====================================================================
@@ -1041,7 +1181,7 @@ async function renderLog(arg, arg2) {
     state.logDraft = d;
   }
   const log = d.log;
-  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const occasions = optionsWith(log.occasion);
   const recent = [];
   const seen = new Set();
   for (const l of state.logs) {
@@ -1395,7 +1535,16 @@ function bindReminderSettings() {
 // Phase 3: weather, outfit suggestions, swap, like/dislike, outfit builder
 // =====================================================================
 const DEFAULT_LOC = { lat: 9.0765, lon: 7.3986, name: 'Abuja' };
-const WEEKDAY_OCC = ['Church', 'Work', 'Work', 'Work', 'Work', 'Work', 'Casual outing']; // Sun..Sat
+// Option shown first on each kind of day: the first of these that is switched on, otherwise the top of the person's list.
+const FIRST_CHOICE = {
+  week: ['Work', 'Uniform or scrubs', 'School or campus', 'Everyday'],
+  saturday: ['Casual outing', 'Everyday', 'Going out'],
+  sunday: ['Church', 'Everyday', 'Casual outing']
+};
+function usualOption(day) {
+  const on = optionsOn();
+  return FIRST_CHOICE[day === 0 ? 'sunday' : day === 6 ? 'saturday' : 'week'].find(n => on.includes(n)) || on[0];
+}
 
 async function loadP3() {
   state.outfits = (await db.all('outfits')).filter(o => !o.deleted)
@@ -1446,8 +1595,8 @@ function wxLineHtml() {
 // ---------- Suggestion context ----------
 function todayOccasion() {
   const t = pref('todayOcc', null);
-  if (t && t.date === todayStr()) return t.occ;
-  return WEEKDAY_OCC[new Date().getDay()];
+  if (t && t.date === todayStr() && optionsOn().includes(t.occ)) return t.occ;
+  return usualOption(new Date().getDay());
 }
 function suggCtx(occasion, extra = {}) {
   return { items: state.items, occasion, weather: weatherFor(todayStr()), locked: [], logs: state.logs,
@@ -1464,20 +1613,23 @@ async function renderSuggestBox() {
   const box = document.getElementById('suggestBox');
   if (!box) return;
   const occ = todayOccasion();
-  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const occasions = optionsWith();
   if (!state.sugg || state.sugg.occasion !== occ || state.sugg.stale) computeCards(occ);
   const s = state.sugg;
   const usable = state.items.filter(i => i.category && !i.needsTagging && i.status !== 'retired').length;
   box.innerHTML = `
     <div class="card">
       <div class="title-row"><h2>Outfit ideas</h2><a class="small" href="#/builder">Build my own</a></div>
-      <div class="chips scroll" id="sOcc">${occasions.map(o => `<button class="chip ${o === occ ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}</div>
+      <div class="chips scroll" id="sOcc">${occasions.map(o => `<button class="chip ${o === occ ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}<a class="chip edit" href="#/options">Change</a></div>
       ${usable < 3 ? `<p class="muted mt">Tag at least a top, a bottom and a pair of shoes to get suggestions.</p>`
         : s.cards.length ? s.cards.map((c, i) => cardHtml(c, i)).join('')
         : `<p class="muted mt">No complete outfit for ${esc(occ)} right now${s.shortage ? `: ${esc(s.shortage)}` : ''}.</p>`}
       ${s.cards.length && s.shortage ? `<p class="small muted">Note: ${esc(s.shortage)}.</p>` : ''}
       ${s.cards.length ? '<button class="btn ghost block" id="sMore">More ideas</button>' : ''}
     </div>`;
+  // Keep the chosen option in view when the row is longer than the screen.
+  const row = document.getElementById('sOcc'), chosen = row.querySelector('.on');
+  if (chosen) row.scrollLeft = chosen.offsetLeft - row.offsetLeft - (row.clientWidth - chosen.offsetWidth) / 2;
   document.getElementById('sOcc').onclick = e => {
     const b = e.target.closest('[data-occ]'); if (!b) return;
     setPref('todayOcc', { date: todayStr(), occ: b.dataset.occ });
@@ -1600,7 +1752,7 @@ async function renderBuilder(arg) {
       if (it) { b.picks[it.slot] = [it.id]; b.locks.add(it.id); }
     }
   }
-  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const occasions = optionsWith(b.occasion);
   const ids = Object.values(b.picks).flat();
   $view.innerHTML = `
     <div class="title-row"><h1>${b.editingId ? 'Edit outfit' : 'Build an outfit'}</h1><a class="btn ghost sm" href="#/outfits">Saved</a></div>
@@ -1857,7 +2009,7 @@ async function renderPlan(arg, arg2) {
     d = state.logDraft = { kind: 'plan', log: plan, isNew: !arg || arg === 'new', routeKey: location.hash, slot: 'all', q: '', sIdx: -1, sList: null };
   }
   const plan = d.log;
-  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const occasions = optionsWith(plan.occasion);
   const w = weatherFor(plan.date);
   $view.innerHTML = `
     <div class="title-row"><h1>${d.isNew ? 'Plan an outfit' : 'Edit plan'}</h1><button class="btn ghost sm" id="plCancel">Cancel</button></div>
@@ -1929,7 +2081,7 @@ async function renderPlan(arg, arg2) {
 function defaultOccasionFor(date) {
   const trip = state.trips.find(t => date >= t.start && date <= t.end);
   if (trip) return 'Travel';
-  return WEEKDAY_OCC[parseDay(date).getDay()];
+  return usualOption(parseDay(date).getDay());
 }
 
 // Today: planned outfit card
@@ -1995,7 +2147,7 @@ async function renderTrip(id) {
   if (!t) { go('#/trips'); return; }
   const days = [];
   for (let ds = t.start; ds <= t.end; ds = addDays(ds, 1)) days.push(ds);
-  const occasions = OCCASIONS.concat(pref('customOccasions', []));
+  const occasions = optionsWith(days.map(ds => t.dayOcc[ds] || 'Travel'));
   const tripPlans = state.plans.filter(p => p.tripId === t.id);
   // packing list: every item planned for the trip, once, plus extras
   const itemIds = [...new Set(tripPlans.flatMap(p => p.itemIds))].filter(i => itemById(i));
@@ -2217,6 +2369,7 @@ document.getElementById('ver').textContent = 'v' + APP_VERSION;
   await loadLogs();
   await loadP3();
   await loadP4();
+  checkOldOptions();
   if (!cloud.configured) { enterApp(); return; }
   let first = true;
   cloud.onChange(user => {
@@ -2230,6 +2383,7 @@ document.getElementById('ver').textContent = 'v' + APP_VERSION;
       enterApp();
     } else {
       route();
+      settleOptions();
     }
     first = false;
   });

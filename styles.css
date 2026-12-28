@@ -289,3 +289,15 @@ ul.plain li { margin: .25rem 0; }
 .idlemeta { display: grid; gap: 4px; }
 .btn.xs { min-height: 32px; padding: 0 10px; font-size: .8rem; }
 .banner-soft { background: var(--accent-soft); border-color: #ecd3b3; }
+
+/* Outfit options */
+.chip.edit { text-decoration: none; border-style: dashed; color: var(--muted); }
+.optrows { display: grid; }
+.optrow { display: flex; align-items: center; gap: 2px; min-height: 48px; border-top: 1px solid var(--line); }
+.optrow:first-child { border-top: 0; }
+.optrow .toggle { flex: 1; min-width: 0; min-height: 48px; font-weight: 500; }
+.optrow .toggle input { flex: none; }
+.optrow .toggle span { overflow-wrap: anywhere; min-width: 0; }
+.optrow small { display: block; font-size: .8rem; font-weight: 400; }
+.optrow .ico-btn { min-width: 44px; min-height: 44px; color: var(--brand); }
+.optrow .ico-btn:disabled { opacity: .25; }
