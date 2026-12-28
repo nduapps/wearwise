@@ -7,7 +7,7 @@ import {
 } from './image.js';
 import { suggest, pickDistinct, mainOf, alternatives, comboKey, OPTION_LIST, SAME_AS } from './suggest.js';
 
-export const APP_VERSION = '4.2.0';
+export const APP_VERSION = '4.3.0';
 
 // ---------- Reference lists ----------
 const CATEGORIES = [
@@ -40,7 +40,9 @@ const state = {
   outfits: [],
   feedback: [],
   sugg: null,
-  builder: null,
+  skipPlan: false,       // true once the person moves past today's planned outfit
+  moreToday: false,
+  open: {},              // which folded sections are open, so a redraw keeps them
   plans: [],
   trips: [],
   installEvent: null
@@ -96,6 +98,26 @@ async function photoUrl(key) {
   const rec = key && await db.getPhoto(key);
   return rec ? URL.createObjectURL(rec.blob) : '';
 }
+// Small menu for less common actions. items: [label, action, danger]
+function menuSheet(title, note, items) {
+  document.getElementById('toast').classList.remove('show');
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap';
+  el.innerHTML = `<div class="sheet menu" role="dialog" aria-modal="true"><h3>${esc(title)}</h3>${note ? `<p class="small muted">${esc(note)}</p>` : ''}
+    ${items.map(([label, , danger], i) => `<button class="menuitem ${danger ? 'red' : ''}" data-i="${i}">${esc(label)}</button>`).join('')}
+    <button class="btn ghost block" data-close>Close</button></div>`;
+  el.addEventListener('click', e => {
+    const b = e.target.closest('[data-i]');
+    if (b || e.target === el || e.target.closest('[data-close]')) el.remove();
+    if (b) items[Number(b.dataset.i)][1]();
+  });
+  document.body.appendChild(el);
+}
+// A section that opens when tapped. Stays open when the screen is redrawn.
+const fold = (key, title, sub, body) => `<details class="card fold" data-fold="${key}" ${state.open[key] ? 'open' : ''}>
+  <summary><span><b>${esc(title)}</b>${sub ? `<small class="muted">${esc(sub)}</small>` : ''}</span></summary><div class="foldbody">${body}</div></details>`;
+$view.addEventListener('toggle', e => { const k = e.target.dataset?.fold; if (k) state.open[k] = e.target.open; }, true);
+
 function dropThumb(key) {
   if (state.thumbs.has(key)) { URL.revokeObjectURL(state.thumbs.get(key)); state.thumbs.delete(key); }
 }
@@ -268,7 +290,7 @@ const routes = {
   calendar: renderCalendar,
   day: renderDay,
   log: renderLog,
-  builder: renderBuilder,
+  builder: openInChooser,
   outfits: renderOutfits,
   insights: renderInsights,
   planner: renderPlanner,
@@ -284,7 +306,7 @@ function go(hash) { if (location.hash === hash) route(); else location.hash = ha
 async function route() {
   const [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'today').split('/');
   const fn = routes[name] || renderToday;
-  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today', planner: 'calendar', plan: 'calendar', trips: 'calendar', trip: 'calendar', options: '' }[name] || name)));
+  document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today', planner: 'calendar', plan: 'calendar', trips: 'calendar', trip: 'calendar', insights: 'wardrobe', options: '' }[name] || name)));
   window.scrollTo(0, 0);
   try { await fn(...args); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
 }
@@ -292,70 +314,32 @@ window.addEventListener('hashchange', route);
 
 // ---------- Today ----------
 async function renderToday() {
-  const items = state.items;
-  const active = items.filter(i => i.status !== 'retired');
-  const toTag = items.filter(i => i.needsTagging).length;
-  const laundryItems = items.filter(i => i.status === 'laundry');
-  const hour = new Date().getHours();
-  const greet = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
-  const name = cloud.user?.name ? ', ' + esc(cloud.user.name.split(' ')[0]) : '';
+  const toTag = state.items.filter(i => i.needsTagging && i.status !== 'retired').length;
+  const laundry = state.items.filter(i => i.status === 'laundry').length;
   const today = todayStr();
   const todays = logsOn(today);
+  const name = cloud.user?.name ? ', ' + esc(cap(cloud.user.name.split(' ')[0])) : '';
   $view.innerHTML = `
     <section class="hero">
-      <p class="muted small">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}</p>
-      <h1>${greet}${name}</h1>
-      <p class="small wx" id="wxLine">${wxLineHtml()}</p>
+      <p class="muted small">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}<span id="wxLine">${wxLineHtml()}</span></p>
+      <h1>What to wear today${name}</h1>
     </section>
     ${installBanner()}
-    ${reminderDue() ? `<div class="card banner"><div><b>Log today’s outfit</b><p class="small">You haven’t recorded what you wore today.</p></div><a class="btn primary sm" href="#/log/new/${today}">Log now</a></div>` : ''}
-    ${plannedTodayHtml()}
-    <div id="suggestBox"></div>
-    <div class="card">
-      <div class="title-row"><h2>Today’s outfit</h2>${todays.length ? `<a class="small" href="#/day/${today}">View day</a>` : ''}</div>
-      ${todays.length ? todays.map(logSummaryHtml).join('') : '<p class="muted">Nothing logged yet today.</p>'}
-      <a class="btn ${todays.length ? 'ghost' : 'primary'} block" href="#/log/new/${today}">${todays.length ? 'Log another outfit today' : 'Log what I’m wearing'}</a>
-    </div>
-    ${laundryItems.length ? `<div class="card">
-      <h2>In laundry (${laundryItems.length})</h2>
-      <div class="minirow">${laundryItems.slice(0, 8).map(i => `<a class="mini" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></a>`).join('')}</div>
-      <div class="row gap wrap"><button class="btn ghost sm" id="allClean">Mark all clean</button><a class="btn ghost sm" href="#/wardrobe" data-quick="laundry">View</a></div>
-    </div>` : ''}
-    <div class="card soft row gap wrap planlinks">
-      <b class="grow">Plan ahead</b><a class="btn ghost sm" href="#/planner">Week planner</a><a class="btn ghost sm" href="#/trips">Trips</a>
-    </div>
-    <div class="stats">
-      <a class="stat" href="#/wardrobe"><b>${active.length}</b><span>items</span></a>
-      <a class="stat" href="#/wardrobe" data-quick="totag"><b>${toTag}</b><span>to tag</span></a>
-      <a class="stat" href="#/calendar"><b>${daysLoggedThisMonth()}</b><span>days logged this month</span></a>
-    </div>
-    <div class="card">
-      <h2>Build your wardrobe</h2>
-      <p class="muted">The more items you tag, the better your outfit ideas become.</p>
-      <div class="row gap wrap">
-        <a class="btn primary" href="#/add">Add an item</a>
-        <button class="btn ghost" id="bulkBtn">Add several photos</button>
-      </div>
-    </div>
-    <div class="card soft">
-      <h2>Coming next</h2>
-      <ul class="plain">
-        <li>Phase 5: backup and restore</li>
-      </ul>
-    </div>`;
+    ${reminderDue() ? '<div class="card banner"><b>What did you wear today?</b><a class="btn primary sm" href="#/log/new">Add it</a></div>' : ''}
+    ${todays.length ? `<div class="card"><div class="title-row"><h2>You’re wearing</h2><a class="small" href="#/day/${today}">View day</a></div>${todays.map(logSummaryHtml).join('')}
+      ${state.moreToday ? '' : '<button class="btn ghost block" id="moreToday">Dress for something else</button>'}</div>` : ''}
+    ${!todays.length || state.moreToday ? '<div id="suggestBox"></div>' : ''}
+    ${toTag || laundry ? `<div class="card rows">
+      ${toTag ? `<a href="#/wardrobe" data-quick="totag"><span>${toTag} photo${toTag === 1 ? '' : 's'} to tag</span><span class="muted">›</span></a>` : ''}
+      ${laundry ? `<a href="#/wardrobe" data-quick="laundry"><span>${laundry} item${laundry === 1 ? '' : 's'} in the laundry</span><span class="muted">›</span></a>` : ''}
+    </div>` : ''}`;
   $view.querySelectorAll('[data-quick]').forEach(a => a.addEventListener('click', () => {
-    const q = a.dataset.quick;
-    state.filters = { ...state.filters, slot: q === 'totag' ? 'totag' : 'all', status: q === 'laundry' ? 'laundry' : 'active' };
+    const tag = a.dataset.quick === 'totag';
+    state.filters = { ...state.filters, q: '', colour: '', formality: '', slot: tag ? 'totag' : 'all', status: tag ? 'active' : 'laundry' };
   }));
-  document.getElementById('bulkBtn').onclick = () => pickFiles(true).then(bulkImport);
-  const ac = document.getElementById('allClean');
-  if (ac) ac.onclick = async () => {
-    for (const it of laundryItems) { it.status = 'clean'; it.updatedAt = new Date().toISOString(); await db.putItem(it); cloud.pushItem(it); }
-    await loadItems(); toast('All marked clean'); renderToday();
-  };
+  document.getElementById('moreToday')?.addEventListener('click', () => { state.moreToday = true; renderToday(); });
   fillThumbs($view);
   bindInstall();
-  $view.querySelectorAll('[data-wearplan]').forEach(b => b.onclick = () => wearPlan(b.dataset.wearplan));
   renderSuggestBox();
   refreshWeather().then(changed => {
     if (!changed || !document.getElementById('wxLine')) return;
@@ -412,18 +396,13 @@ async function renderWardrobe() {
   const opt = (v, l, cur) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(l)}</option>`;
   const toTagCount = state.items.filter(i => i.needsTagging).length;
   $view.innerHTML = `
-    <div class="title-row"><h1>Wardrobe</h1><a class="btn primary sm" href="#/add">+ Add</a></div>
-    <input class="search" id="q" type="search" placeholder="Search name, colour, occasion…" value="${esc(f.q)}">
+    <div class="title-row"><h1>Wardrobe</h1><a class="small" href="#/insights">Insights ›</a></div>
+    <div class="searchrow"><input class="search" id="q" type="search" placeholder="Search your wardrobe…" value="${esc(f.q)}"><button class="btn ghost" id="fBtn"></button></div>
     <div class="chips scroll" id="slotChips">
-      ${[['all', 'All'], ...SLOTS, ...(toTagCount ? [['totag', `To tag (${toTagCount})`]] : [])]
+      ${[['all', 'All'], ...(toTagCount ? [['totag', `To tag (${toTagCount})`]] : []), ...SLOTS]
         .map(([v, l]) => `<button class="chip ${f.slot === v ? 'on' : ''}" data-v="${v}">${esc(l)}</button>`).join('')}
     </div>
-    <div class="filters">
-      <select id="fColour">${opt('', 'Any colour', f.colour)}${COLOURS.map(([n]) => opt(n, cap(n), f.colour)).join('')}</select>
-      <select id="fForm">${opt('', 'Any formality', f.formality)}${Object.entries(FORMALITY).map(([k, v]) => opt(k, `${k} · ${v}`, f.formality)).join('')}</select>
-      <select id="fStatus">${opt('active', 'In use', f.status)}${opt('', 'All incl. retired', f.status)}${Object.entries(STATUS).map(([k, v]) => opt(k, v, f.status)).join('')}</select>
-      <select id="fSort">${opt('recent', 'Recently added', f.sort)}${opt('most', 'Most worn', f.sort)}${opt('least', 'Least worn', f.sort)}${opt('last', 'Last worn', f.sort)}${opt('name', 'Name A–Z', f.sort)}</select>
-    </div>
+    <div id="fNote"></div>
     <div id="grid" class="grid"></div>`;
   const rerender = () => renderGrid();
   const q = document.getElementById('q');
@@ -434,9 +413,34 @@ async function renderWardrobe() {
     document.querySelectorAll('#slotChips .chip').forEach(c => c.classList.toggle('on', c.dataset.v === v));
     rerender();
   };
-  [['fColour', 'colour'], ['fForm', 'formality'], ['fStatus', 'status'], ['fSort', 'sort']].forEach(([id, k]) => {
-    document.getElementById(id).onchange = e => { f[k] = e.target.value; rerender(); };
-  });
+  // One Filter button. The note underneath always says which filters are on.
+  const note = () => {
+    const on = [f.colour && cap(f.colour), f.formality && FORMALITY[f.formality], f.status !== 'active' && (STATUS[f.status] || 'Including retired')].filter(Boolean);
+    document.getElementById('fBtn').textContent = on.length ? `Filter (${on.length})` : 'Filter';
+    const dirty = f.status === 'laundry' && state.items.some(i => i.status === 'laundry');
+    document.getElementById('fNote').innerHTML = on.length ? `<div class="filternote"><span class="small">Showing: ${esc(on.join(', '))}</span><button class="btn ghost xs" id="fClear">Clear</button>${dirty ? '<button class="btn primary xs" id="allClean">Mark all clean</button>' : ''}</div>` : '';
+    document.getElementById('fClear')?.addEventListener('click', () => { Object.assign(f, { colour: '', formality: '', status: 'active' }); note(); rerender(); });
+    document.getElementById('allClean')?.addEventListener('click', async () => {
+      for (const it of state.items.filter(i => i.status === 'laundry')) { it.status = 'clean'; it.updatedAt = new Date().toISOString(); await db.putItem(it); cloud.pushItem(it); }
+      await loadItems(); toast('All marked clean'); f.status = 'active'; note(); rerender();
+    });
+  };
+  document.getElementById('fBtn').onclick = () => {
+    const el = document.createElement('div');
+    el.className = 'sheet-wrap';
+    el.innerHTML = `<div class="sheet form" role="dialog" aria-modal="true"><h3>Filter and sort</h3>
+      <label class="field">Colour<select id="fColour">${opt('', 'Any colour', f.colour)}${COLOURS.map(([n]) => opt(n, cap(n), f.colour)).join('')}</select></label>
+      <label class="field">How formal<select id="fForm">${opt('', 'Any', f.formality)}${Object.entries(FORMALITY).map(([k, v]) => opt(k, v, f.formality)).join('')}</select></label>
+      <label class="field">Show<select id="fStatus">${opt('active', 'Clothes in use', f.status)}${opt('', 'Everything, including retired', f.status)}${Object.entries(STATUS).map(([k, v]) => opt(k, v, f.status)).join('')}</select></label>
+      <label class="field">Order<select id="fSort">${opt('recent', 'Recently added', f.sort)}${opt('most', 'Most worn', f.sort)}${opt('least', 'Least worn', f.sort)}${opt('last', 'Last worn', f.sort)}${opt('name', 'Name A–Z', f.sort)}</select></label>
+      <button class="btn primary block" data-close>Show clothes</button></div>`;
+    el.addEventListener('click', e => { if (e.target === el || e.target.closest('[data-close]')) el.remove(); });
+    document.body.appendChild(el);
+    [['fColour', 'colour'], ['fForm', 'formality'], ['fStatus', 'status'], ['fSort', 'sort']].forEach(([id, k]) => {
+      document.getElementById(id).onchange = e => { f[k] = e.target.value; note(); rerender(); };
+    });
+  };
+  note();
   renderGrid();
 }
 
@@ -448,7 +452,7 @@ async function renderGrid() {
     grid.outerHTML = `<div class="empty" id="grid"><p>Your wardrobe is empty.</p><a class="btn primary" href="#/add">Add your first item</a></div>`;
     return;
   }
-  if (!list.length) { grid.innerHTML = `<p class="muted center span">No items match these filters.</p>`; return; }
+  if (!list.length) { grid.innerHTML = '<p class="muted center span">Nothing to show here.</p>'; return; }
   grid.innerHTML = list.map(i => `
     <a class="tile ${i.status !== 'clean' ? 'dim' : ''}" href="#/item/${i.id}">
       <div class="ph" data-key="${esc(i.photoKey || '')}"></div>
@@ -476,16 +480,14 @@ function pickFiles(multiple, camera) {
 
 async function renderAddStart() {
   $view.innerHTML = `
-    <h1>Add an item</h1>
+    <h1>Add clothes</h1>
     <p class="muted">Lay the item flat or hang it against a plain wall, in good light.</p>
     <div class="bigbtns">
       <button class="big" id="camBtn"><span class="ico">📷</span>Take a photo</button>
-      <button class="big" id="galBtn"><span class="ico">🖼️</span>Choose from gallery</button>
-      <button class="big alt" id="bulkBtn"><span class="ico">🗂️</span>Add several photos<small>Saved to “To tag” so you can tag them later</small></button>
+      <button class="big" id="galBtn"><span class="ico">🖼️</span>Choose photos<small>Pick one, or several to tag later</small></button>
     </div>`;
   document.getElementById('camBtn').onclick = () => pickFiles(false, true).then(f => f[0] && startDraft(f[0]));
-  document.getElementById('galBtn').onclick = () => pickFiles(false).then(f => f[0] && startDraft(f[0]));
-  document.getElementById('bulkBtn').onclick = () => pickFiles(true).then(bulkImport);
+  document.getElementById('galBtn').onclick = () => pickFiles(true).then(f => f.length > 1 ? bulkImport(f) : f[0] && startDraft(f[0]));
 }
 
 function blankItem() {
@@ -499,6 +501,7 @@ function blankItem() {
 async function startDraft(file, existing) {
   toast('Opening photo…');
   const source = await loadImageFile(file);
+  state.allCats = false; state.open.moreTags = false;
   state.draft = {
     item: existing ? { ...existing } : blankItem(),
     isNew: !existing,
@@ -614,6 +617,26 @@ function renderChipGroup(key) {
   if (!el) return;
   const [opts, multi] = GROUPS[key]();
   el.innerHTML = chipGroupHtml(key, opts, multi);
+  renderQuickTags();
+}
+
+// The short part of the form: five likely categories, and what WearWise filled in.
+const USUAL_CATS = ['Shirt', 'T-shirt', 'Trousers', 'Dress', 'Shoes'];
+function renderQuickTags() {
+  const it = state.draft?.item, quick = document.getElementById('catQuick'), auto = document.getElementById('autoTags');
+  if (!it || !quick) return;
+  const uses = {};
+  for (const i of state.items) if (i.category) uses[i.category] = (uses[i.category] || 0) + 1;
+  const mine = Object.keys(uses).filter(c => uses[c] > 1).sort((a, b) => uses[b] - uses[a]).slice(0, 3);
+  const list = [...new Set([...mine, ...USUAL_CATS])].slice(0, 5);
+  if (it.category && !list.includes(it.category)) list.unshift(it.category);
+  quick.hidden = !!state.allCats;
+  quick.innerHTML = list.map(c => `<button type="button" class="chip ${it.category === c ? 'on' : ''}" data-group="category" data-v="${esc(c)}">${esc(c)}</button>`).join('') + '<button type="button" class="chip edit" data-more>More…</button>';
+  document.querySelector('.chips[data-for="category"]').hidden = !state.allCats;
+  const chip = (key, text, sw) => `<button type="button" class="chip" data-goto="${key}">${sw ? `<i class="sw" style="background:${sw}"></i>` : ''}${esc(text)}</button>`;
+  auto.innerHTML = chip('colours', (it.colours || []).map(cap).join(', ') || 'Add a colour', COLOUR_HEX[(it.colours || [])[0]])
+    + chip('formality', FORMALITY[it.formality] || 'How formal') + chip('weather', (it.weather || []).join(', ') || 'Any weather')
+    + ((it.occasions || []).length ? chip('occasions', 'Only for ' + it.occasions.join(', ')) : '');
 }
 
 async function renderEditor() {
@@ -621,72 +644,75 @@ async function renderEditor() {
   if (!d) { go('#/add'); return; }
   const it = d.item;
   $view.innerHTML = `
-    <div class="title-row"><h1>${d.isNew ? 'New item' : 'Edit item'}</h1><button class="btn ghost sm" id="cancelBtn">Cancel</button></div>
+    <div class="title-row"><h1>${d.isNew ? 'Add item' : 'Edit item'}</h1><button class="btn ghost sm" id="cancelBtn">Cancel</button></div>
     <div class="editor-photo">
       <div id="preview" class="preview"></div>
       <p id="bgStatus" class="small muted center" hidden></p>
       ${d.source ? `
       <div class="row gap wrap center">
         <button class="btn ghost sm" id="bgBtn">Remove background</button>
-        <button class="btn ghost sm" id="rotL" aria-label="Rotate left">⟲</button>
-        <button class="btn ghost sm" id="rotR" aria-label="Rotate right">⟳</button>
-        <button class="btn ghost sm" id="cropBtn">Crop</button>
+        <button class="btn ghost sm" id="cropBtn">Turn or crop</button>
       </div>
       <div id="cropPanel" class="crop" hidden>
-        ${['top', 'bottom', 'left', 'right'].map(s => `<label>${cap(s)}<input type="range" min="0" max="45" value="${Math.round(d.crop[s] * 100)}" data-side="${s}"></label>`).join('')}
-        <button class="btn ghost sm" id="cropReset">Reset crop</button>
-      </div>` : `
-      <div class="row gap wrap center">
-        <button class="btn ghost sm" id="editPhoto">Edit photo</button>
-        <button class="btn ghost sm" id="replacePhoto">Replace photo</button>
-      </div>`}
+        <div class="row gap center turn"><button class="btn ghost sm" id="rotL">⟲ Turn left</button><button class="btn ghost sm" id="rotR">⟳ Turn right</button></div>
+        ${['top', 'bottom', 'left', 'right'].map(s => `<label>Crop ${s}<input type="range" min="0" max="45" value="${Math.round(d.crop[s] * 100)}" data-side="${s}"></label>`).join('')}
+        <button class="btn ghost sm" id="cropReset">Undo crop</button>
+      </div>` : '<div class="row center"><button class="btn ghost sm" id="changePhoto">Change photo</button></div>'}
     </div>
 
     <form id="form" class="form" autocomplete="off">
-      <label class="field">Name <span class="muted small">(optional — filled in for you if blank)</span>
-        <input name="name" value="${esc(it.name)}" placeholder="e.g. Navy wool suit jacket"></label>
+      <div class="card"><b>What is it?</b><div class="chips mt8" id="catQuick"></div><div class="chips mt8" data-for="category" ${state.allCats ? '' : 'hidden'}></div></div>
+      <div class="card"><b>Filled in for you</b><div class="chips mt8" id="autoTags"></div><p class="small muted mt8">Tap any of these to change it.</p></div>
 
-      <div class="field"><span>Category</span><div class="chips" data-for="category"></div></div>
-      <div class="field"><span>Formality</span><div class="chips" data-for="formality"></div></div>
-      <div class="field"><span>Occasions <span class="muted small">(choose all that apply)</span></span><div class="chips" data-for="occasions"></div>
-        <button type="button" class="link small" id="addOcc">+ Add your own occasion</button></div>
-      <div class="field"><span>Colours <span class="muted small">(detected from the photo — tap to correct; first chosen is the main colour)</span></span><div class="chips" data-for="colours"></div></div>
-      <div class="field"><span>Pattern</span><div class="chips" data-for="pattern"></div></div>
-      <div class="field"><span>Fabric</span><div class="chips" data-for="fabric"></div></div>
-      <div class="field"><span>Weather</span><div class="chips" data-for="weather"></div></div>
-      <div class="field"><span>Status</span><div class="chips" data-for="status"></div></div>
-
-      <details class="more"><summary>More details (optional)</summary>
+      <details class="more" id="moreTags" data-fold="moreTags" ${state.open.moreTags ? 'open' : ''}><summary>More details</summary>
+        <div class="field"><span>Colours <span class="muted small">(the first one chosen is the main colour)</span></span><div class="chips" data-for="colours"></div></div>
+        <div class="field"><span>How formal</span><div class="chips" data-for="formality"></div></div>
+        <div class="field"><span>Weather</span><div class="chips" data-for="weather"></div></div>
+        <div class="field"><span>Wear it only for <span class="muted small">(leave empty for anything that suits)</span></span><div class="chips" data-for="occasions"></div>
+          <button type="button" class="link small" id="addOcc">+ Add your own</button></div>
+        <div class="field"><span>Pattern</span><div class="chips" data-for="pattern"></div></div>
+        <div class="field"><span>Fabric</span><div class="chips" data-for="fabric"></div></div>
+        <div class="field"><span>Status</span><div class="chips" data-for="status"></div></div>
+        <label class="field">Name <span class="muted small">(filled in if blank)</span><input name="name" value="${esc(it.name)}" placeholder="e.g. Navy wool jacket"></label>
         <label class="field">Brand<input name="brand" value="${esc(it.brand)}"></label>
         <label class="field">Date bought<input name="purchaseDate" type="date" value="${esc(it.purchaseDate)}"></label>
         <label class="field">Cost (₦)<input name="cost" type="number" inputmode="numeric" min="0" step="1" value="${it.cost ?? ''}"></label>
       </details>
 
       <div class="savebar">
-        <button type="submit" class="btn primary block" id="saveBtn">Save item</button>
-        ${d.isNew ? '<button type="button" class="btn ghost block" id="saveNext">Save and add another</button>' : ''}
+        <button type="submit" class="btn primary block" id="saveBtn">Save</button>
+        ${d.isNew ? '<button type="button" class="link small" id="saveNext">Save and add another</button>' : ''}
       </div>
     </form>`;
 
+  document.getElementById('catQuick').addEventListener('click', e => {
+    if (e.target.closest('[data-more]')) { state.allCats = !state.allCats; renderQuickTags(); }
+  });
+  document.getElementById('autoTags').onclick = e => {
+    const b = e.target.closest('[data-goto]'); if (!b) return;
+    document.getElementById('moreTags').open = true;
+    document.querySelector(`.chips[data-for="${b.dataset.goto}"]`).closest('.field').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
   Object.keys(GROUPS).forEach(renderChipGroup);
 
   // existing photo preview
   if (!d.source) {
     const url = await photoUrl(it.photoKey);
     document.getElementById('preview').innerHTML = url ? `<img class="preview-canvas" src="${url}" alt="">` : '<div class="noimg big-ph"></div>';
-    document.getElementById('editPhoto').onclick = async () => {
+    const editPhoto = async () => {
       const rec = await db.getPhoto(it.photoKey);
       if (!rec) { toast('No photo saved for this item.'); return; }
       d.source = await loadImageFile(rec.blob);
       d.photoChanged = true;
       renderEditor();
     };
-    document.getElementById('replacePhoto').onclick = () => pickFiles(false).then(async f => {
+    const newPhoto = () => pickFiles(false).then(async f => {
       if (!f[0]) return;
       d.source = await loadImageFile(f[0]); d.cut = null; d.useCut = false; d.photoChanged = true; d.coloursTouched = false;
       renderEditor();
       if (pref('autoBg', true) && pref('bgReady', false)) runBgRemoval();
     });
+    document.getElementById('changePhoto').onclick = () => url ? menuSheet('Photo', '', [['Edit this photo', editPhoto], ['Use a new photo', newPhoto]]) : newPhoto();
   } else {
     refreshPreview();
     document.getElementById('bgBtn').onclick = () => {
@@ -726,6 +752,7 @@ async function renderEditor() {
       if (key === 'category') {
         it.slot = SLOT_OF[it.category] || '';
         suggestDefaults(it, d);
+        state.allCats = false; state.open.moreTags = false;
       }
     }
     renderChipGroup(key);
@@ -750,7 +777,7 @@ async function renderEditor() {
   const form = document.getElementById('form');
   const doSave = async (next) => {
     if (d.busy) { toast('Please wait for background removal to finish.'); return; }
-    if (!it.category) { toast('Choose a category first.'); document.querySelector('[data-for="category"]').scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+    if (!it.category) { toast('Tap what it is first.'); document.getElementById('catQuick').parentElement.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
     const fd = new FormData(form);
     it.name = (fd.get('name') || '').trim();
     it.brand = (fd.get('brand') || '').trim();
@@ -800,6 +827,7 @@ async function renderEditExisting(id) {
   const item = await db.getItem(id);
   if (!item || item.deleted) { go('#/wardrobe'); return; }
   if (!state.draft || state.draft.item.id !== id) {
+    state.allCats = false; state.open.moreTags = false;
     state.draft = { item: { ...item, occasions: [...(item.occasions || [])], colours: [...(item.colours || [])], weather: [...(item.weather || [])] },
       isNew: false, source: null, cut: null, useCut: false, rotation: 0, crop: { top: 0, bottom: 0, left: 0, right: 0 },
       photoChanged: false, coloursTouched: true, formalityTouched: true, busy: false };
@@ -816,7 +844,7 @@ async function renderItem(id) {
   const tags = (arr) => (arr || []).map(t => `<span class="tag">${esc(t)}</span>`).join('') || '<span class="muted">—</span>';
   const cpw = it.cost && it.timesWorn ? naira(Math.round(it.cost / it.timesWorn)) : '—';
   $view.innerHTML = `
-    <div class="title-row"><a class="back" href="#/wardrobe">‹ Wardrobe</a></div>
+    <div class="title-row"><a class="back" href="#/wardrobe">‹ Wardrobe</a><button class="ico-btn" id="itMenu" aria-label="More choices">⋯</button></div>
     <div class="detail-photo ${it.hasCutout ? 'checker' : ''}">${url ? `<img src="${url}" alt="">` : '<div class="noimg big-ph"></div>'}</div>
     <h1 class="mt">${esc(itemName(it))}</h1>
     ${it.needsTagging ? '<p class="badge warn inline">Needs tagging</p>' : ''}
@@ -825,39 +853,35 @@ async function renderItem(id) {
       <div><b>${fmtDate(it.lastWorn)}</b><span>last worn</span></div>
       <div><b>${cpw}</b><span>cost per wear</span></div>
     </div>
-    <dl class="facts">
-      <dt>Category</dt><dd>${esc(it.category || '—')}</dd>
-      <dt>Formality</dt><dd>${it.formality ? `${it.formality} · ${FORMALITY[it.formality]}` : '—'}</dd>
-      <dt>Status</dt><dd>${esc(STATUS[it.status] || '—')}${it.status === 'retired' && it.retiredReason ? ` · ${esc(it.retiredReason)}` : ''}</dd>
-      <dt>Colours</dt><dd>${(it.colours || []).map(c => `<span class="tag"><i class="sw" style="background:${COLOUR_HEX[c] || '#ccc'}"></i>${esc(cap(c))}</span>`).join('') || '—'}</dd>
-      <dt>Occasions</dt><dd>${tags(it.occasions)}</dd>
-      <dt>Pattern</dt><dd>${esc(it.pattern || '—')}</dd>
-      <dt>Fabric</dt><dd>${esc(it.fabric || '—')}</dd>
-      <dt>Weather</dt><dd>${tags(it.weather)}</dd>
-      ${it.brand ? `<dt>Brand</dt><dd>${esc(it.brand)}</dd>` : ''}
-      ${it.purchaseDate ? `<dt>Bought</dt><dd>${fmtDate(it.purchaseDate)}</dd>` : ''}
-      ${it.cost != null ? `<dt>Cost</dt><dd>${naira(it.cost)}</dd>` : ''}
-      <dt>Added</dt><dd>${fmtDate(it.createdAt)}</dd>
-    </dl>
-    <div class="actions">
+    <div class="two">
       <a class="btn primary" href="#/edit/${it.id}">${it.needsTagging ? 'Tag this item' : 'Edit'}</a>
-      ${!it.needsTagging && it.category && it.status !== 'retired' ? `<a class="btn ghost" href="#/builder/${it.id}">Build an outfit around this</a>` : ''}
-      ${it.status === 'laundry' || it.status === 'tailor'
-        ? '<button class="btn ghost" id="cleanBtn">Mark as clean</button>'
-        : it.status !== 'retired' ? '<button class="btn ghost" id="laundryBtn">Send to laundry</button>' : ''}
-      <button class="btn ghost" id="retireBtn">${it.status === 'retired' ? 'Bring back into use' : 'Retire item'}</button>
-      <button class="btn danger-ghost" id="deleteBtn">Delete</button>
+      ${it.status === 'clean' ? '<button class="btn ghost" id="laundryBtn">Send to laundry</button>'
+        : it.status === 'retired' ? '<button class="btn ghost" id="retireBtn">Use it again</button>' : '<button class="btn ghost" id="cleanBtn">Mark as clean</button>'}
     </div>
+    ${fold('itemFacts', 'Details', '', `<dl class="facts">
+        <dt>Category</dt><dd>${esc(it.category || '—')}</dd>
+        <dt>Formality</dt><dd>${it.formality ? `${it.formality} · ${FORMALITY[it.formality]}` : '—'}</dd>
+        <dt>Status</dt><dd>${esc(STATUS[it.status] || '—')}${it.status === 'retired' && it.retiredReason ? ` · ${esc(it.retiredReason)}` : ''}</dd>
+        <dt>Colours</dt><dd>${(it.colours || []).map(c => `<span class="tag"><i class="sw" style="background:${COLOUR_HEX[c] || '#ccc'}"></i>${esc(cap(c))}</span>`).join('') || '—'}</dd>
+        <dt>Occasions</dt><dd>${tags(it.occasions)}</dd>
+        <dt>Pattern</dt><dd>${esc(it.pattern || '—')}</dd>
+        <dt>Fabric</dt><dd>${esc(it.fabric || '—')}</dd>
+        <dt>Weather</dt><dd>${tags(it.weather)}</dd>
+        ${it.brand ? `<dt>Brand</dt><dd>${esc(it.brand)}</dd>` : ''}
+        ${it.purchaseDate ? `<dt>Bought</dt><dd>${fmtDate(it.purchaseDate)}</dd>` : ''}
+        ${it.cost != null ? `<dt>Cost</dt><dd>${naira(it.cost)}</dd>` : ''}
+        <dt>Added</dt><dd>${fmtDate(it.createdAt)}</dd>
+      </dl>`)}
     ${wearHistoryHtml(it)}`;
 
   const setStatus = async (s, msg) => { it.status = s; await saveItem(it); toast(msg); renderItem(id); };
   document.getElementById('cleanBtn')?.addEventListener('click', () => setStatus('clean', 'Marked as clean'));
   document.getElementById('laundryBtn')?.addEventListener('click', () => setStatus('laundry', 'Sent to laundry'));
-  document.getElementById('retireBtn').onclick = async () => {
-    if (it.status === 'retired') return setStatus('clean', 'Back in use');
+  document.getElementById('retireBtn')?.addEventListener('click', () => setStatus('clean', 'Back in use'));
+  const retire = async () => {
     if (await confirmSheet('Retire this item?', 'It leaves your wardrobe and suggestions, but its history is kept. You can bring it back later.', 'Retire')) setStatus('retired', 'Item retired');
   };
-  document.getElementById('deleteBtn').onclick = async () => {
+  const remove = async () => {
     if (!(await confirmSheet('Delete this item?', 'The photo and all its details will be removed for good. To keep its history, retire it instead.', 'Delete', true))) return;
     if (it.photoKey) { await db.deletePhoto(it.photoKey); dropThumb(it.photoKey); }
     const tomb = { id: it.id, deleted: true, updatedAt: new Date().toISOString() };
@@ -867,6 +891,11 @@ async function renderItem(id) {
     toast('Item deleted');
     go('#/wardrobe');
   };
+  document.getElementById('itMenu').onclick = () => menuSheet(itemName(it), '', [
+    ...(!it.needsTagging && it.category && it.status !== 'retired' ? [['Choose an outfit with this', () => go(`#/log/around/${it.id}`)]] : []),
+    ...(it.status !== 'retired' ? [['Retire: stop using it, keep its history', retire]] : []),
+    ['Delete', remove, true]
+  ]);
 }
 
 // ---------- Placeholder tabs ----------
@@ -887,43 +916,27 @@ async function renderSettings() {
   const u = cloud.user;
   $view.innerHTML = `
     <h1>Settings</h1>
-    <div class="card">
-      <h2>Account and sync</h2>
-      ${!cloud.configured ? '<p class="muted small">Cloud sync is not set up. Everything is saved on this phone only.</p>'
+    <a class="card fold linkrow" href="#/options"><span><b>What I dress for</b><small class="muted">${esc(optionsOn().join(', '))}</small></span></a>
+    ${fold('sAcc', 'Account and sync', !cloud.configured ? 'This phone only' : u ? u.email : 'Not signed in', `${!cloud.configured ? '<p class="muted small">Cloud sync is not set up. Everything is saved on this phone only.</p>'
         : u ? `<p>Signed in as <b>${esc(u.name || u.email)}</b><br><span class="muted small">${esc(u.email)}</span></p>
                <p class="muted small">Item details and outfit options sync to your account. Photos stay on this phone.</p>
                <div class="row gap wrap"><button class="btn ghost sm" id="syncBtn">Sync now</button><button class="btn ghost sm" id="outBtn">Sign out</button></div>`
         : `<p class="muted small">Sign in with Google to keep your item details safe if you change phones.</p>
-           <button class="btn primary sm" id="inBtn">Sign in with Google</button>`}
-    </div>
-    <div class="card">
-      <h2>Photos</h2>
-      <label class="toggle"><input type="checkbox" id="autoBg" ${pref('autoBg', true) ? 'checked' : ''}> Remove backgrounds automatically</label>
+           <button class="btn primary sm" id="inBtn">Sign in with Google</button>`}`)}
+    ${fold('sWx', 'Weather and suggestions', pref('weatherLoc', DEFAULT_LOC).name, suggestSettingsHtml())}
+    ${fold('sRem', 'Reminder and laundry', pref('reminderOn', true) ? `Reminder at ${pref('reminderTime', '21:00')}` : 'Reminder off', reminderSettingsHtml())}
+    ${fold('sPho', 'Photos', pref('autoBg', true) ? 'Backgrounds removed automatically' : 'Backgrounds kept', `<label class="toggle"><input type="checkbox" id="autoBg" ${pref('autoBg', true) ? 'checked' : ''}> Remove backgrounds automatically</label>
       <p class="muted small">${pref('bgReady', false) ? 'Background tool is downloaded and works offline.' : 'The background tool downloads once (about 40 MB) the first time you use it.'}</p>
-      ${!pref('bgReady', false) ? '<button class="btn ghost sm" id="dlBg">Download it now (Wi-Fi)</button>' : ''}
-    </div>
-    <div class="card">
-      <h2>What I dress for</h2>
-      <p class="small">${esc(optionsOn().join(', '))}</p>
-      <a class="btn ghost sm" href="#/options">Change outfit options</a>
-    </div>
-    ${suggestSettingsHtml()}
-    ${reminderSettingsHtml()}
-    <div class="card">
-      <h2>App</h2>
-      ${!isStandalone() && state.installEvent ? '<button class="btn primary sm" id="installBtn">Install on home screen</button>' : ''}
+      ${!pref('bgReady', false) ? '<button class="btn ghost sm" id="dlBg">Download it now (Wi-Fi)</button>' : ''}`)}
+    ${fold('sApp', 'About WearWise', `Version ${APP_VERSION}`, `${!isStandalone() && state.installEvent ? '<button class="btn primary sm" id="installBtn">Install on home screen</button>' : ''}
       ${!isStandalone() && !state.installEvent && isIOS() ? '<p class="small">To install: tap Share in Safari, then “Add to Home Screen”.</p>' : ''}
       ${isStandalone() ? '<p class="small">Installed on this device.</p>' : ''}
       <p class="small">${state.items.length} items${storage ? ' · ' + storage : ''}</p>
       <p class="small"><a href="get.html">About WearWise and how to install it</a><br><a href="privacy.html">Privacy policy</a><br><a href="mailto:handyapps.mid26@gmail.com?subject=WearWise">Email support</a></p>
-      <p class="small muted">WearWise version ${APP_VERSION} · Phase 4</p>
-    </div>
-    <div class="card">
-      <h2>Delete my data</h2>
-      <p class="muted small">${u ? 'Permanently deletes your WearWise account, everything synced to it, and everything on this phone, photos included.'
+      `)}
+    ${fold('sDel', 'Delete my data', '', `<p class="muted small">${u ? 'Permanently deletes your WearWise account, everything synced to it, and everything on this phone, photos included.'
         : 'Permanently deletes your whole wardrobe from this phone, photos included.'}</p>
-      <button class="btn danger-ghost sm" id="wipeBtn">${u ? 'Delete my account and data' : 'Delete everything on this phone'}</button>
-    </div>`;
+      <button class="btn danger-ghost sm" id="wipeBtn">${u ? 'Delete my account and data' : 'Delete everything on this phone'}</button>`)}`;
   document.getElementById('wipeBtn').onclick = () => deleteEverything();
   document.getElementById('autoBg').onchange = e => setPref('autoBg', e.target.checked);
   bindReminderSettings();
@@ -1086,10 +1099,6 @@ async function loadLogs() {
     .sort((a, b) => (b.date + (b.createdAt || '')).localeCompare(a.date + (a.createdAt || '')));
 }
 function logsOn(date) { return state.logs.filter(l => l.date === date).reverse(); }
-function daysLoggedThisMonth() {
-  const prefix = todayStr().slice(0, 7);
-  return new Set(state.logs.filter(l => l.date.startsWith(prefix)).map(l => l.date)).size;
-}
 
 // Wear counts are always worked out from the logs, so editing or deleting a log keeps them right.
 async function recalcWear() {
@@ -1152,10 +1161,11 @@ function logSummaryHtml(log) {
 
 function wearHistoryHtml(it) {
   const hist = state.logs.filter(l => (l.itemIds || []).includes(it.id));
+  if (!hist.length) return '';
   return `<div class="card soft"><h2>Wear history</h2>
     ${hist.length ? `<div class="hist">${hist.slice(0, 30).map(l => `<a href="#/day/${l.date}"><span>${esc(dayLabel(l.date))}</span><span class="muted">${esc(l.occasion || '')}${l.place ? ' · ' + esc(l.place) : ''}</span></a>`).join('')}</div>
       ${hist.length > 30 ? `<p class="small muted">Showing the latest 30 of ${hist.length}.</p>` : ''}`
-      : '<p class="muted small">Not worn yet. Log an outfit from the Today screen.</p>'}
+      : '<p class="muted small">Not worn yet.</p>'}
   </div>`;
 }
 
@@ -1168,10 +1178,17 @@ function newLog(date) {
 async function renderLog(arg, arg2) {
   let d = state.logDraft;
   if (!d || d.routeKey !== location.hash) {
-    if (arg === 'new' || !arg) {
+    if (arg === 'outfit') {
+      const o = state.outfits.find(x => x.id === arg2);
+      if (!o) { go('#/outfits'); return; }
+      d = { log: { ...newLog(), itemIds: o.itemIds.filter(id => itemById(id)), occasion: o.occasions?.[0] || '', outfitId: o.id }, isNew: true, outfit: o };
+    } else if (arg === 'around') {
+      d = { log: { ...newLog(), itemIds: itemById(arg2) ? [arg2] : [], occasion: todayOccasion() }, isNew: true };
+    } else if (arg === 'new' || !arg) {
       let date = arg2 && /^\d{4}-\d\d-\d\d$/.test(arg2) ? arg2 : todayStr();
       if (date > todayStr()) date = todayStr();
       d = { log: newLog(date), isNew: true };
+      if (date === todayStr()) d.log.occasion = state.sugg?.occasion || todayOccasion();
     } else {
       const found = await db.getLog(arg);
       if (!found || found.deleted) { go('#/calendar'); return; }
@@ -1191,36 +1208,54 @@ async function renderLog(arg, arg2) {
     seen.add(sig); recent.push(l);
     if (recent.length >= 6) break;
   }
+  const forToday = log.date === todayStr(), chips = [...state.outfits.slice(0, 8).map(o => `<button type="button" class="chip" data-outfit="${o.id}">♥ ${esc(o.name)}</button>`),
+    ...recent.map(l => `<button type="button" class="chip" data-copy="${l.id}">${esc(dayLabel(l.date))}${l.occasion ? ' · ' + esc(l.occasion) : ''}</button>`)];
   $view.innerHTML = `
-    <div class="title-row"><h1>${d.isNew ? 'Log an outfit' : 'Edit outfit'}</h1><button class="btn ghost sm" id="lgCancel">Cancel</button></div>
+    <div class="title-row"><h1>${d.outfit ? 'Edit saved outfit' : d.isNew ? 'Choose an outfit' : 'Edit outfit'}</h1><button class="btn ghost sm" id="lgCancel">Cancel</button></div>
     <form id="lgForm" class="form" autocomplete="off">
-      <label class="field">Date<input type="date" name="date" value="${esc(log.date)}" max="${todayStr()}"></label>
-      <div class="field"><span>Occasion</span><div class="chips" id="occChips">
+      ${d.isNew && !forToday ? `<p class="muted">For ${esc(dayLabel(log.date, true))}</p>` : ''}
+      ${d.outfit ? `<label class="field">Name<input name="oname" value="${esc(d.outfit.name)}" maxlength="60"></label>` : ''}
+      <div class="chips scroll" id="occChips" aria-label="What it is for">
         ${occasions.map(o => `<button type="button" class="chip ${log.occasion === o ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}
-      </div></div>
-      <div class="field"><span>What you wore <span class="muted small" id="selCount"></span></span>
+      </div>
+      <div class="card"><b>Outfit <span class="muted small" id="selCount"></span></b>
         <div id="selected" class="minirow sel"></div>
+        ${d.isNew && forToday ? '<button type="button" class="btn ghost block" id="lgFill">Fill the rest for me</button>' : ''}
       </div>
-      ${recent.length || state.outfits.length ? `<div class="field"><span>Same as before <span class="muted small">(tap to copy)</span></span>
-        <div class="chips scroll" id="copyRow">${state.outfits.slice(0, 8).map(o => `<button type="button" class="chip" data-outfit="${o.id}">★ ${esc(o.name)}</button>`).join('')}${recent.map(l => `<button type="button" class="chip" data-copy="${l.id}">${esc(dayLabel(l.date))}${l.occasion ? ' · ' + esc(l.occasion) : ''}</button>`).join('')}</div></div>` : ''}
-      <div class="field"><span>Tap items to add or remove</span>
-        <input class="search" id="pickQ" type="search" placeholder="Search your wardrobe…" value="${esc(d.q)}">
-        <div class="chips scroll" id="pickSlots">${[['all', 'All'], ...SLOTS].map(([v, l]) => `<button type="button" class="chip ${d.slot === v ? 'on' : ''}" data-slot="${v}">${esc(l)}</button>`).join('')}</div>
-        <div id="picker" class="pickgrid"></div>
-      </div>
-      <details class="more" ${log.place || log.note || log.lookPhotoKey ? 'open' : ''}><summary>Place, note and full-look photo (optional)</summary>
-        <label class="field">Place or event<input name="place" value="${esc(log.place)}" placeholder="e.g. FMC Keffi, St Mark’s harvest"></label>
+      ${chips.length && !d.outfit ? `<details class="more"><summary>Use a saved or past outfit</summary><div class="chips" id="copyRow">${chips.join('')}</div>
+        ${state.outfits.length ? '<p><a class="small" href="#/outfits">See all saved outfits</a></p>' : ''}</details>` : ''}
+      ${d.outfit ? '' : `<details class="more" ${log.place || log.note || log.lookPhotoKey ? 'open' : ''}><summary>Date, place, note and photo</summary>
+        <label class="field">Date<input type="date" name="date" value="${esc(log.date)}" max="${todayStr()}"></label>
+        <label class="field">Place or event<input name="place" value="${esc(log.place)}" placeholder="e.g. Office, Ada’s wedding"></label>
         <label class="field">Note<input name="note" value="${esc(log.note)}" placeholder="e.g. Received compliments"></label>
         <div class="field"><span>Full-look photo</span><div id="lookBox"></div></div>
-      </details>
+      </details>`}
+      <input class="search" id="pickQ" type="search" placeholder="Search your wardrobe…" value="${esc(d.q)}">
+      <div class="chips scroll" id="pickSlots">${[['all', 'All'], ...SLOTS].map(([v, l]) => `<button type="button" class="chip ${d.slot === v ? 'on' : ''}" data-slot="${v}">${esc(l)}</button>`).join('')}</div>
+      <div id="picker" class="pickgrid"></div>
       <div class="savebar">
-        <button type="submit" class="btn primary block" id="lgSave">${d.isNew ? 'Save outfit' : 'Save changes'}</button>
-        ${!d.isNew ? '<button type="button" class="btn danger-ghost block" id="lgDelete">Delete this log</button>' : ''}
+        <button type="submit" class="btn primary block" id="lgSave">${d.outfit || !d.isNew ? 'Save changes' : forToday ? 'Wear this' : 'Save'}</button>
+        ${d.isNew && !d.outfit ? '<button type="button" class="link small" id="lgKeep">Save for another day</button>' : ''}
       </div>
+      ${!d.isNew ? '<button type="button" class="btn danger-ghost block" id="lgDelete">Delete from calendar</button>' : ''}
     </form>`;
 
   renderSelected(); renderPicker(); renderLookBox();
 
+  document.getElementById('lgFill')?.addEventListener('click', () => {
+    const occ = log.occasion || todayOccasion();
+    const res = suggest(suggCtx(occ, { locked: log.itemIds }));
+    if (!res.outfits.length) { toast(res.shortage ? `Can’t complete it: ${res.shortage}` : 'No matching outfit found', 4000); return; }
+    log.itemIds = [...new Set([...log.itemIds, ...res.outfits[0].items.map(i => i.id)])];
+    renderSelected(); renderPicker();
+  });
+  document.getElementById('lgKeep')?.addEventListener('click', async () => {
+    if (!log.itemIds.length) { toast('Tap at least one item first.'); return; }
+    const name = window.prompt('Name this outfit', `${log.occasion || 'My'} outfit`);
+    if (name === null) return;
+    await saveOutfit({ name: name.trim() || 'My outfit', itemIds: log.itemIds, occasions: log.occasion ? [log.occasion] : [] });
+    state.logDraft = null; toast('Outfit saved'); go('#/outfits');
+  });
   document.getElementById('occChips').onclick = e => {
     const b = e.target.closest('[data-occ]'); if (!b) return;
     log.occasion = log.occasion === b.dataset.occ ? '' : b.dataset.occ;
@@ -1244,7 +1279,7 @@ async function renderLog(arg, arg2) {
       document.querySelectorAll('#occChips .chip').forEach(c => c.classList.toggle('on', c.dataset.occ === log.occasion));
     }
     renderSelected(); renderPicker();
-    toast('Outfit copied — adjust if needed');
+    toast('Outfit copied. Change it if you need to.');
   });
   document.getElementById('pickQ').oninput = e => { d.q = e.target.value.trim(); renderPicker(); };
   document.getElementById('pickSlots').onclick = e => {
@@ -1255,16 +1290,20 @@ async function renderLog(arg, arg2) {
   };
   document.getElementById('lgCancel').onclick = () => { state.logDraft = null; history.length > 1 ? history.back() : go('#/today'); };
   document.getElementById('lgDelete')?.addEventListener('click', async () => {
-    if (!(await confirmSheet('Delete this log?', 'Wear counts for these items will be updated.', 'Delete', true))) return;
-    await deleteLog(log); state.logDraft = null; toast('Log deleted'); go(`#/day/${log.date}`);
+    if (!(await confirmSheet('Delete this outfit from the calendar?', 'Wear counts for these items will be updated.', 'Delete', true))) return;
+    await deleteLog(log); state.logDraft = null; toast('Deleted'); go(`#/day/${log.date}`);
   });
 
   document.getElementById('lgForm').onsubmit = async e => {
     e.preventDefault();
-    if (!log.itemIds.length) { toast('Tap at least one item you wore.'); document.getElementById('picker').scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+    if (!log.itemIds.length) { toast('Tap at least one item.'); document.getElementById('picker').scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
     const fd = new FormData(e.target);
+    if (d.outfit) {
+      await saveOutfit({ id: d.outfit.id, name: (fd.get('oname') || '').trim() || d.outfit.name, itemIds: log.itemIds, occasions: log.occasion ? [log.occasion] : [] });
+      state.logDraft = null; toast('Changes saved'); go('#/outfits'); return;
+    }
     const date = fd.get('date') || todayStr();
-    if (date > todayStr()) { toast('You can only log today or earlier. Planning ahead comes in Phase 4.'); return; }
+    if (date > todayStr()) { toast('To plan ahead, open Calendar and tap the day.'); return; }
     log.date = date;
     log.place = (fd.get('place') || '').trim();
     log.note = (fd.get('note') || '').trim();
@@ -1279,8 +1318,8 @@ async function renderLog(arg, arg2) {
       }
       await saveLog(log);
       const wasNew = d.isNew;
-      state.logDraft = null;
-      toast(wasNew ? 'Outfit logged' : 'Changes saved');
+      state.logDraft = null; state.moreToday = false;
+      toast(wasNew ? 'Outfit saved' : 'Changes saved');
       if (wasNew && pref('askLaundry', true)) await laundrySheet(log.itemIds);
       go(log.date === todayStr() ? '#/today' : `#/day/${log.date}`);
     } catch (err) {
@@ -1383,6 +1422,9 @@ function laundrySheet(ids) {
 }
 
 // ---------- Calendar ----------
+// Month, Week and Trips are three views of one Calendar screen.
+const calTabs = on => `<h1>Calendar</h1><div class="seg">${[['calendar', 'Month'], ['planner', 'Week'], ['trips', 'Trips']].map(([h, l]) => `<a href="#/${h}" class="${h === on ? 'on' : ''}" ${h === on ? 'aria-current="page"' : ''}>${l}</a>`).join('')}</div>`;
+
 async function renderCalendar() {
   if (!state.calMonth) { const n = new Date(); state.calMonth = new Date(n.getFullYear(), n.getMonth(), 1); }
   const m = state.calMonth, y = m.getFullYear(), mo = m.getMonth();
@@ -1412,7 +1454,7 @@ async function renderCalendar() {
   const daysLogged = Object.keys(byDay).length;
   const elapsed = prefix === today.slice(0, 7) ? Number(today.slice(8)) : prefix < today.slice(0, 7) ? days : 0;
   $view.innerHTML = `
-    <div class="title-row"><h1>Calendar</h1><div class="row gap"><a class="btn ghost sm" href="#/planner">Planner</a><a class="btn primary sm" href="#/log/new/${today}">+ Log</a></div></div>
+    ${calTabs('calendar')}
     <div class="calnav">
       <button class="btn ghost sm" id="calPrev" aria-label="Previous month">‹</button>
       <b>${m.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })}</b>
@@ -1422,10 +1464,11 @@ async function renderCalendar() {
       ${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(w => `<div class="wd">${w}</div>`).join('')}
       ${cells}
     </div>
+    <p class="small muted center">Tap a day to see it, or to add or plan an outfit.</p>
     ${prefix !== today.slice(0, 7) ? '<div class="center row"><button class="link" id="calToday">Back to this month</button></div>' : ''}
     <div class="card">
       <h2>This month</h2>
-      <p>${daysLogged} day${daysLogged === 1 ? '' : 's'} logged${elapsed ? ` of ${elapsed}` : ''} · ${monthLogs.length} outfit${monthLogs.length === 1 ? '' : 's'}</p>
+      <p>${daysLogged} day${daysLogged === 1 ? '' : 's'} recorded${elapsed ? ` of ${elapsed}` : ''} · ${monthLogs.length} outfit${monthLogs.length === 1 ? '' : 's'}</p>
       ${top.length ? `<p class="small muted">Most worn</p><div class="hist">${top.map(([i, n]) => `<a href="#/item/${i.id}"><span>${esc(itemName(i))}</span><span class="muted">${n}×</span></a>`).join('')}</div>` : ''}
     </div>`;
   document.getElementById('calPrev').onclick = () => { state.calMonth = new Date(y, mo - 1, 1); renderCalendar(); };
@@ -1457,10 +1500,10 @@ async function renderDay(date) {
           : `<a class="tile" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div><div class="cap">${esc(itemName(i))}</div></a>`).join('')}</div>
         ${l.note ? `<p class="small mt">${esc(l.note)}</p>` : ''}
       </div>`;
-    }).join('') : canLog ? `<div class="card soft"><p class="muted">Nothing logged for this day.</p></div>` : ''}
-    ${date >= todayStr() ? `<div class="card ${plansOn(date).length ? '' : 'soft'}"><h2>Planned</h2>${plansOn(date).map(planSummaryHtml).join('') || '<p class="muted small">No outfit planned for this day.</p>'}
-      <a class="btn ghost block" href="#/plan/new/${date}">${plansOn(date).length ? 'Plan another outfit' : 'Plan an outfit for this day'}</a></div>` : ''}
-    ${canLog ? `<a class="btn ${ls.length ? 'ghost' : 'primary'} block" href="#/log/new/${date}">${ls.length ? 'Add another outfit for this day' : 'Log an outfit for this day'}</a>` : ''}`;
+    }).join('') : canLog ? `<div class="card soft"><p class="muted">Nothing saved for this day.</p></div>` : ''}
+    ${plansOn(date).length && date >= todayStr() ? `<div class="card"><h2>Planned</h2>${plansOn(date).map(planSummaryHtml).join('')}</div>` : ''}
+    ${date > todayStr() ? `<a class="btn ${plansOn(date).length ? 'ghost' : 'primary'} block" href="#/plan/new/${date}">${plansOn(date).length ? 'Plan another outfit' : 'Plan an outfit'}</a>` : ''}
+    ${canLog ? `<a class="btn ${ls.length ? 'ghost' : 'primary'} block" href="#/log/new/${date}">${ls.length ? 'Add another outfit' : 'Add what you wore'}</a>` : ''}`;
   fillThumbs($view);
 }
 
@@ -1480,7 +1523,7 @@ function googleCalendarLink(time) {
   const e = new Date(d.getTime() + 5 * 60000);
   const f = x => `${x.getFullYear()}${pad2(x.getMonth() + 1)}${pad2(x.getDate())}T${pad2(x.getHours())}${pad2(x.getMinutes())}00`;
   const p = new URLSearchParams({
-    action: 'TEMPLATE', text: 'Log today’s outfit in WearWise', dates: `${f(d)}/${f(e)}`,
+    action: 'TEMPLATE', text: 'Save today’s outfit in WearWise', dates: `${f(d)}/${f(e)}`,
     ctz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Lagos',
     details: `Open WearWise: ${appUrl()}#/log/new`, recur: 'RRULE:FREQ=DAILY'
   });
@@ -1493,9 +1536,9 @@ function downloadIcs(time) {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Ndu Apps//WearWise//EN', 'BEGIN:VEVENT',
     'UID:wearwise-daily-reminder@nduapps.com', `DTSTAMP:${stamp}`, `DTSTART:${t}T${hh}${mm}00`, 'DURATION:PT5M',
-    'RRULE:FREQ=DAILY', 'SUMMARY:Log today’s outfit in WearWise', `URL:${appUrl()}#/log/new`,
+    'RRULE:FREQ=DAILY', 'SUMMARY:Save today’s outfit in WearWise', `URL:${appUrl()}#/log/new`,
     `DESCRIPTION:Open WearWise: ${appUrl()}#/log/new`,
-    'BEGIN:VALARM', 'TRIGGER:PT0M', 'ACTION:DISPLAY', 'DESCRIPTION:Log today’s outfit', 'END:VALARM',
+    'BEGIN:VALARM', 'TRIGGER:PT0M', 'ACTION:DISPLAY', 'DESCRIPTION:Save today’s outfit', 'END:VALARM',
     'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' }));
@@ -1505,16 +1548,13 @@ function downloadIcs(time) {
 
 function reminderSettingsHtml() {
   const t = pref('reminderTime', '21:00');
-  return `<div class="card">
-    <h2>Daily reminder</h2>
-    <label class="field">Reminder time<input type="time" id="remTime" value="${esc(t)}"></label>
-    <label class="toggle"><input type="checkbox" id="remOn" ${pref('reminderOn', true) ? 'checked' : ''}> Remind me on the Today screen</label>
+  return `    <label class="field">Reminder time<input type="time" id="remTime" value="${esc(t)}"></label>
+    <label class="toggle"><input type="checkbox" id="remOn" ${pref('reminderOn', true) ? 'checked' : ''}> Remind me when I open WearWise</label>
     <p class="small muted">For an alert on your phone at that time, add a repeating reminder to your calendar:</p>
     <div class="row gap wrap"><a class="btn ghost sm" id="gcal" target="_blank" rel="noopener" href="${esc(googleCalendarLink(t))}">Add to Google Calendar</a>
       <button class="btn ghost sm" id="icsBtn">Download calendar file</button></div>
     <hr class="sep">
-    <label class="toggle"><input type="checkbox" id="askLaundry" ${pref('askLaundry', true) ? 'checked' : ''}> Ask about laundry after logging an outfit</label>
-  </div>`;
+    <label class="toggle"><input type="checkbox" id="askLaundry" ${pref('askLaundry', true) ? 'checked' : ''}> Ask about laundry after I choose an outfit</label>`;
 }
 
 function bindReminderSettings() {
@@ -1587,9 +1627,7 @@ function wxIcon(code) {
 }
 function wxLineHtml() {
   const w = weatherFor(todayStr());
-  const loc = pref('weatherLoc', DEFAULT_LOC);
-  if (!w) return `<span class="muted">Weather not available${navigator.onLine ? '' : ' offline'} · suggestions ignore weather</span>`;
-  return `${wxIcon(w.code)} ${w.tmax}°C max, ${w.tmin}°C min · ${w.rain}% chance of rain · ${esc(loc.name)}`;
+  return w ? ` · ${wxIcon(w.code)} ${w.tmax}°C${w.rain >= 40 ? ` · ${w.rain}% rain` : ''} · ${esc(pref('weatherLoc', DEFAULT_LOC).name)}` : '';
 }
 
 // ---------- Suggestion context ----------
@@ -1603,115 +1641,113 @@ function suggCtx(occasion, extra = {}) {
     feedback: state.feedback, today: todayStr(), repeatDays: Number(pref('repeatDays', 14)), ...extra };
 }
 
+// Builds the list of ideas for Today. Ideas with a different main item come first, then other combinations.
 function computeCards(occasion) {
-  const res = suggest(suggCtx(occasion));
-  const cards = pickDistinct(res.outfits, 3);
-  state.sugg = { occasion, all: res.outfits, cards, shown: new Set(cards.map(mainOf)), shortage: res.shortage, swapSeen: cards.map(() => ({})) };
+  const plans = state.skipPlan ? [] : plansOn(todayStr()).filter(p => !p.done)
+    .map(p => ({ plan: p, occasion: p.occasion, items: p.itemIds.map(itemById).filter(Boolean) })).filter(c => c.items.length);
+  const occ = plans[0]?.occasion || occasion;
+  const res = suggest(suggCtx(occ));
+  let left = res.outfits.slice(0, 1500);
+  const ideas = [];
+  while (left.length && ideas.length < 40) {
+    const batch = pickDistinct(left, 40 - ideas.length), keys = new Set(batch.map(c => c.key));
+    ideas.push(...batch);
+    left = left.filter(c => !keys.has(c.key));
+  }
+  state.sugg = { occasion: occ, ideas: [...plans, ...ideas], i: 0, shortage: res.shortage, seen: {} };
 }
 
 async function renderSuggestBox() {
   const box = document.getElementById('suggestBox');
   if (!box) return;
-  const occ = todayOccasion();
-  const occasions = optionsWith();
-  if (!state.sugg || state.sugg.occasion !== occ || state.sugg.stale) computeCards(occ);
-  const s = state.sugg;
+  if (!state.sugg) computeCards(todayOccasion());
+  const s = state.sugg, c = s.ideas[s.i], occ = c?.occasion || s.occasion;
+  const chips = `<div class="chips scroll" id="sOcc">${optionsWith(occ).map(o => `<button class="chip ${o === occ ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}<a class="chip edit" href="#/options">Change</a></div>`;
   const usable = state.items.filter(i => i.category && !i.needsTagging && i.status !== 'retired').length;
-  box.innerHTML = `
-    <div class="card">
-      <div class="title-row"><h2>Outfit ideas</h2><a class="small" href="#/builder">Build my own</a></div>
-      <div class="chips scroll" id="sOcc">${occasions.map(o => `<button class="chip ${o === occ ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}<a class="chip edit" href="#/options">Change</a></div>
-      ${usable < 3 ? `<p class="muted mt">Tag at least a top, a bottom and a pair of shoes to get suggestions.</p>`
-        : s.cards.length ? s.cards.map((c, i) => cardHtml(c, i)).join('')
-        : `<p class="muted mt">No complete outfit for ${esc(occ)} right now${s.shortage ? `: ${esc(s.shortage)}` : ''}.</p>`}
-      ${s.cards.length && s.shortage ? `<p class="small muted">Note: ${esc(s.shortage)}.</p>` : ''}
-      ${s.cards.length ? '<button class="btn ghost block" id="sMore">More ideas</button>' : ''}
-    </div>`;
+  const own = '<p class="center"><a class="ownlink" href="#/log/new">Choose my own outfit</a></p>';
+  if (!c) {
+    box.innerHTML = `${chips}<div class="card empty">${usable < 3
+      ? `<p>Add at least a top, a bottom and a pair of shoes, and WearWise will suggest what to wear.</p><a class="btn primary" href="#/add">Add clothes</a>`
+      : `<p>No complete outfit for ${esc(occ)} right now${s.shortage ? `: ${esc(s.shortage)}` : ''}.</p>`}</div>${usable ? own : ''}`;
+  } else {
+    const saved = state.outfits.some(o => comboKey(o.itemIds) === comboKey(c.items.map(x => x.id)));
+    box.innerHTML = `${chips}
+      <div class="card idea">
+        <div class="title-row"><h2>${c.plan ? 'Planned for today' : matchWord(c.score)}</h2><div class="row">
+          <button class="ico-btn heart" id="iSave" aria-label="${saved ? 'Saved outfit' : 'Save this outfit'}" aria-pressed="${saved}">${saved ? '♥' : '♡'}</button>
+          <button class="ico-btn" id="iMenu" aria-label="More choices">⋯</button></div></div>
+        <div class="ideagrid ${c.items.length % 2 ? 'odd' : ''}">${c.items.map(it => `<button type="button" data-swap="${it.id}" aria-label="Swap ${esc(itemName(it))}"><div class="ph" data-key="${esc(it.photoKey || '')}"></div><span>${esc(itemName(it))}</span></button>`).join('')}</div>
+        <p class="small muted center">Tap an item to swap it</p>
+        <button class="btn primary block" id="iWear">Wear this</button>
+        ${s.ideas.length > 1 ? '<button class="btn ghost block" id="iNext">Next idea</button>' : ''}
+        ${s.shortage && !c.plan ? `<p class="small muted">Note: ${esc(s.shortage)}.</p>` : ''}
+      </div>${own}`;
+    document.getElementById('iWear').onclick = e => { e.target.disabled = true; wearOutfit(c.items.map(x => x.id), occ, c.plan); };
+    document.getElementById('iNext')?.addEventListener('click', () => nextIdea());
+    document.getElementById('iSave').onclick = async () => {
+      if (saved) { toast('Already saved. Find it under Choose my own outfit.'); return; }
+      await saveOutfit({ name: `${occ || 'My'} outfit`, itemIds: c.items.map(x => x.id), occasions: occ ? [occ] : [] });
+      await addFeedback('like', c);
+      toast('Saved. Find it under Choose my own outfit.'); renderSuggestBox();
+    };
+    document.getElementById('iMenu').onclick = () => menuSheet('This outfit', c.plan ? 'You planned this one.' : c.reasons.slice(0, 4).join(' · '), [
+      ['Change it myself', () => openChooser(c.items.map(x => x.id), occ)],
+      ...(c.plan ? [['Edit the plan', () => go(`#/plan/${c.plan.id}`)]] : [['Not for me, don’t show it again', async () => {
+        await addFeedback('dislike', c);
+        s.ideas.splice(s.i, 1); s.seen = {};
+        if (s.i >= s.ideas.length) s.i = 0;
+        toast('Got it. You won’t see that one again.'); renderSuggestBox();
+      }]])
+    ]);
+    box.querySelectorAll('[data-swap]').forEach(b => b.onclick = () => swapItem(b.dataset.swap));
+  }
   // Keep the chosen option in view when the row is longer than the screen.
   const row = document.getElementById('sOcc'), chosen = row.querySelector('.on');
   if (chosen) row.scrollLeft = chosen.offsetLeft - row.offsetLeft - (row.clientWidth - chosen.offsetWidth) / 2;
-  document.getElementById('sOcc').onclick = e => {
+  row.onclick = e => {
     const b = e.target.closest('[data-occ]'); if (!b) return;
     setPref('todayOcc', { date: todayStr(), occ: b.dataset.occ });
-    renderSuggestBox();
+    state.skipPlan = true; state.sugg = null; renderSuggestBox();
   };
-  document.getElementById('sMore')?.addEventListener('click', () => {
-    const next = pickDistinct(s.all, 3, s.shown);
-    if (!next.length) { s.shown = new Set(); toast('Starting again from the best ideas'); }
-    s.cards = next.length ? next : pickDistinct(s.all, 3);
-    s.cards.forEach(c => s.shown.add(mainOf(c)));
-    s.swapSeen = s.cards.map(() => ({}));
-    renderSuggestBox();
-  });
-  box.querySelectorAll('.scard').forEach(el => el.addEventListener('click', e => onCardClick(e, Number(el.dataset.i))));
   fillThumbs(box);
 }
+const matchWord = n => n >= 85 ? 'Great match' : n >= 65 ? 'Good match' : 'Fair match';
 
-function cardHtml(c, i) {
-  return `<div class="scard" data-i="${i}">
-    <div class="srow">${c.items.map(it => `<button type="button" class="sitem" data-slot="${it.slot}" data-id="${it.id}" title="${esc(itemName(it))}">
-      <div class="ph" data-key="${esc(it.photoKey || '')}"></div><span>${esc(it.category)}</span></button>`).join('')}</div>
-    <p class="swaphint small" hidden>Tap an item to swap it for the next best choice.</p>
-    <div class="smeta"><span class="score" title="Match score out of 100">${c.score}</span><span class="small muted">${esc(c.reasons.slice(0, 3).join(' · ') || 'A balanced combination')}</span></div>
-    <div class="sbtns">
-      <button class="btn primary sm" data-act="wear">Wear this</button>
-      <button class="btn ghost sm" data-act="swap">Swap</button>
-      <button class="btn ghost sm" data-act="save" aria-label="Save outfit">♡ Save</button>
-      <button class="btn ghost sm" data-act="no" aria-label="Not for me">✕</button>
-    </div></div>`;
+function nextIdea() {
+  const s = state.sugg;
+  s.i++; s.seen = {};
+  if (s.i >= s.ideas.length) { s.i = 0; toast('That was the last idea. Starting again.'); }
+  renderSuggestBox();
 }
 
-async function onCardClick(e, i) {
-  const s = state.sugg, c = s.cards[i];
-  if (!c) return;
-  const cardEl = e.currentTarget;
-  const act = e.target.closest('[data-act]')?.dataset.act;
-  const itemBtn = e.target.closest('.sitem');
-  if (itemBtn && cardEl.classList.contains('swapping')) {
-    const slot = itemBtn.dataset.slot;
-    const seen = s.swapSeen[i][slot] || (s.swapSeen[i][slot] = new Set([itemBtn.dataset.id]));
-    let alts = alternatives(c, slot, suggCtx(s.occasion)).filter(a => !seen.has(a.items.find(x => x.slot === slot)?.id));
-    if (!alts.length) { seen.clear(); seen.add(itemBtn.dataset.id); alts = alternatives(c, slot, suggCtx(s.occasion)); }
-    if (!alts.length) { toast('No other clean item suits this slot'); return; }
-    const next = alts[0];
-    seen.add(next.items.find(x => x.slot === slot).id);
-    s.cards[i] = next;
-    await renderSuggestBox();
-    const again = document.querySelector(`.scard[data-i="${i}"]`);
-    again?.classList.add('swapping'); if (again) again.querySelector('.swaphint').hidden = false;
-    return;
-  }
-  if (itemBtn) { go(`#/item/${itemBtn.dataset.id}`); return; }
-  if (act === 'swap') {
-    const on = cardEl.classList.toggle('swapping');
-    cardEl.querySelector('.swaphint').hidden = !on;
-  } else if (act === 'no') {
-    await addFeedback('dislike', c);
-    const replacement = pickDistinct(s.all.filter(x => x.key !== c.key), 1, new Set([...s.shown, ...s.cards.map(mainOf)]))[0];
-    if (replacement) { s.cards[i] = replacement; s.shown.add(mainOf(replacement)); s.swapSeen[i] = {}; }
-    else s.cards.splice(i, 1);
-    toast('Got it — you won’t see that one again');
-    renderSuggestBox();
-  } else if (act === 'save') {
-    const name = window.prompt('Name this outfit', `${s.occasion} outfit`);
-    if (name === null) return;
-    await saveOutfit({ name: name.trim() || `${s.occasion} outfit`, itemIds: c.items.map(x => x.id), occasions: [s.occasion] });
-    await addFeedback('like', c);
-    toast('Outfit saved');
-  } else if (act === 'wear') {
-    await wearOutfit(c.items.map(x => x.id), s.occasion);
-  }
+// Replace one item of the idea on screen with the next best choice for the same place.
+function swapItem(id) {
+  const s = state.sugg, c = s.ideas[s.i], old = c.items.find(x => x.id === id);
+  const place = old.slot === 'accessory' ? old.category : old.slot;
+  const seen = s.seen[place] || (s.seen[place] = new Set());
+  seen.add(id);
+  const all = alternatives(c, old.slot, suggCtx(c.occasion || s.occasion), id);
+  const newOne = a => a.items.find(x => !c.items.some(y => y.id === x.id)).id;
+  let alts = all.filter(a => !seen.has(newOne(a)));
+  if (!alts.length) { seen.clear(); seen.add(id); alts = all; }
+  if (!alts.length) { toast('No other clean item fits here.'); return; }
+  seen.add(newOne(alts[0]));
+  s.ideas[s.i] = { ...alts[0], ...(c.plan ? { plan: c.plan, occasion: c.occasion } : {}) };
+  renderSuggestBox();
 }
 
-async function wearOutfit(itemIds, occasion) {
+
+
+async function wearOutfit(itemIds, occasion, plan) {
   const log = newLog(todayStr());
   log.itemIds = [...itemIds];
   log.occasion = occasion || '';
   const match = state.outfits.find(o => comboKey(o.itemIds) === comboKey(itemIds));
   if (match) log.outfitId = match.id;
   await saveLog(log);
-  state.sugg = null;
-  toast('Logged as today’s outfit');
+  if (plan) { plan.done = true; plan.logId = log.id; await putRecord('plans', plan); await loadP4(); }
+  state.sugg = null; state.moreToday = false;
+  toast('Saved as today’s outfit');
   if (pref('askLaundry', true)) await laundrySheet(log.itemIds);
   go('#/today');
 }
@@ -1737,118 +1773,22 @@ async function saveOutfit({ id, name, itemIds, occasions }) {
   return o;
 }
 
-// ---------- Outfit builder ----------
-const BUILD_SLOTS = [['top', 'Top'], ['bottom', 'Bottom'], ['full', 'Full outfit'], ['outer', 'Outer layer'], ['footwear', 'Footwear'], ['accessory', 'Accessories']];
-
-async function renderBuilder(arg) {
-  let b = state.builder;
-  if (!b || (arg && arg !== b.fromArg)) {
-    b = state.builder = { fromArg: arg, occasion: todayOccasion(), picks: { top: [], bottom: [], full: [], outer: [], footwear: [], accessory: [] }, locks: new Set(), editingId: null, name: '' };
-    if (arg && arg.startsWith('o_')) {
-      const o = state.outfits.find(x => x.id === arg.slice(2));
-      if (o) { b.editingId = o.id; b.name = o.name; b.occasion = o.occasions?.[0] || b.occasion; o.itemIds.map(itemById).filter(Boolean).forEach(i => b.picks[i.slot].push(i.id)); }
-    } else if (arg) {
-      const it = itemById(arg);
-      if (it) { b.picks[it.slot] = [it.id]; b.locks.add(it.id); }
-    }
-  }
-  const occasions = optionsWith(b.occasion);
-  const ids = Object.values(b.picks).flat();
-  $view.innerHTML = `
-    <div class="title-row"><h1>${b.editingId ? 'Edit outfit' : 'Build an outfit'}</h1><a class="btn ghost sm" href="#/outfits">Saved</a></div>
-    <p class="muted small">Choose items yourself, lock the ones you want to keep 🔒, then let WearWise fill the rest.</p>
-    <div class="field"><span class="lbl">Occasion</span><div class="chips scroll" id="bOcc">${occasions.map(o => `<button class="chip ${o === b.occasion ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}</div></div>
-    <div class="slots">${BUILD_SLOTS.map(([slot, label]) => {
-      const list = b.picks[slot].map(itemById).filter(Boolean);
-      return `<div class="slotrow">
-        <div class="slotlbl">${label}</div>
-        <div class="slotitems">${list.length ? list.map(i => `<div class="slotitem ${b.locks.has(i.id) ? 'locked' : ''}">
-            <div class="mini"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></div>
-            <span class="small">${esc(itemName(i))}</span>
-            <button class="ico-btn" data-lock="${i.id}" aria-label="Lock">${b.locks.has(i.id) ? '🔒' : '🔓'}</button>
-            <button class="ico-btn" data-clear="${i.id}" aria-label="Remove">×</button></div>`).join('') : '<span class="muted small">Empty</span>'}</div>
-        <button class="btn ghost sm" data-choose="${slot}">${slot === 'accessory' ? 'Add' : list.length ? 'Change' : 'Choose'}</button>
-      </div>`;
-    }).join('')}</div>
-    <button class="btn primary block" id="bFill">Fill the rest for me</button>
-    <div class="row gap mt">
-      <button class="btn ghost block" id="bSave" ${ids.length ? '' : 'disabled'}>${b.editingId ? 'Save changes' : 'Save outfit'}</button>
-      <button class="btn ghost block" id="bWear" ${ids.length ? '' : 'disabled'}>Wear today</button>
-    </div>
-    <button class="link small mt" id="bReset">Start again</button>`;
-  fillThumbs($view);
-
-  document.getElementById('bOcc').onclick = e => { const c = e.target.closest('[data-occ]'); if (!c) return; b.occasion = c.dataset.occ; renderBuilder(); };
-  $view.querySelectorAll('[data-lock]').forEach(x => x.onclick = () => { const id = x.dataset.lock; b.locks.has(id) ? b.locks.delete(id) : b.locks.add(id); renderBuilder(); });
-  $view.querySelectorAll('[data-clear]').forEach(x => x.onclick = () => { const id = x.dataset.clear; for (const k in b.picks) b.picks[k] = b.picks[k].filter(v => v !== id); b.locks.delete(id); renderBuilder(); });
-  $view.querySelectorAll('[data-choose]').forEach(x => x.onclick = () => chooseForSlot(x.dataset.choose));
-  document.getElementById('bReset').onclick = () => { state.builder = null; renderBuilder(); };
-  document.getElementById('bFill').onclick = () => {
-    const locked = [...b.locks].filter(id => itemById(id));
-    // a locked full outfit replaces top/bottom and vice versa
-    const res = suggest(suggCtx(b.occasion, { locked }));
-    const best = res.outfits[0];
-    if (!best) { toast(res.shortage ? `Can’t complete it: ${res.shortage}` : 'No matching outfit found', 4000); return; }
-    for (const k in b.picks) b.picks[k] = b.picks[k].filter(id => b.locks.has(id));
-    for (const it of best.items) if (!b.picks[it.slot].includes(it.id)) {
-      if (it.slot === 'accessory') b.picks.accessory.push(it.id); else b.picks[it.slot] = [it.id];
-    }
-    if (b.picks.full.length) { b.picks.top = b.picks.top.filter(id => b.locks.has(id)); b.picks.bottom = b.picks.bottom.filter(id => b.locks.has(id)); }
-    toast(`Filled · match ${best.score}`);
-    renderBuilder();
-  };
-  document.getElementById('bSave').onclick = async () => {
-    const name = window.prompt('Name this outfit', b.name || `${b.occasion} outfit`);
-    if (name === null) return;
-    const o = await saveOutfit({ id: b.editingId, name: name.trim() || `${b.occasion} outfit`, itemIds: Object.values(b.picks).flat(), occasions: [b.occasion] });
-    b.editingId = o.id; b.name = o.name;
-    toast('Outfit saved');
-    renderBuilder();
-  };
-  document.getElementById('bWear').onclick = async () => {
-    const all = Object.values(b.picks).flat();
-    state.builder = null;
-    await wearOutfit(all, b.occasion);
-  };
+// Old links to the outfit builder open the one screen for choosing an outfit.
+function openInChooser(arg) {
+  location.replace(!arg ? '#/log/new' : arg.startsWith('o_') ? `#/log/outfit/${arg.slice(2)}` : `#/log/around/${arg}`);
 }
-
-function chooseForSlot(slot) {
-  const b = state.builder;
-  const list = state.items.filter(i => i.slot === slot && i.status !== 'retired' && !i.needsTagging)
-    .sort((x, y) => (x.status === 'clean' ? 0 : 1) - (y.status === 'clean' ? 0 : 1) || itemName(x).localeCompare(itemName(y)));
-  const el = document.createElement('div');
-  el.className = 'sheet-wrap';
-  el.innerHTML = `<div class="sheet tall" role="dialog" aria-modal="true">
-    <div class="title-row"><h3>Choose ${esc(BUILD_SLOTS.find(s => s[0] === slot)[1].toLowerCase())}</h3><button class="btn ghost sm" data-close>Close</button></div>
-    ${list.length ? `<div class="pickgrid">${list.map(i => `<button type="button" class="pick ${b.picks[slot].includes(i.id) ? 'on' : ''}" data-pick="${i.id}">
-      <div class="ph" data-key="${esc(i.photoKey || '')}"></div><span class="pname">${esc(itemName(i))}</span>
-      ${i.status !== 'clean' ? `<span class="badge">${esc(STATUS[i.status])}</span>` : ''}<span class="tick">✓</span></button>`).join('')}</div>`
-      : '<p class="muted">No tagged items in this slot yet.</p>'}</div>`;
-  document.body.appendChild(el);
-  fillThumbs(el);
-  el.addEventListener('click', e => {
-    if (e.target === el || e.target.closest('[data-close]')) { el.remove(); if (slot === 'accessory') renderBuilder(); return; }
-    const p = e.target.closest('[data-pick]'); if (!p) return;
-    const id = p.dataset.pick;
-    if (slot === 'accessory') {
-      const arr = b.picks.accessory; const k = arr.indexOf(id);
-      if (k >= 0) { arr.splice(k, 1); b.locks.delete(id); } else { arr.push(id); b.locks.add(id); }
-      p.classList.toggle('on', k < 0);
-      return;
-    }
-    b.picks[slot].forEach(old => b.locks.delete(old));
-    b.picks[slot] = [id]; b.locks.add(id);
-    if (slot === 'full') { b.picks.top.forEach(x => b.locks.delete(x)); b.picks.bottom.forEach(x => b.locks.delete(x)); b.picks.top = []; b.picks.bottom = []; }
-    if (slot === 'top' || slot === 'bottom') { b.picks.full.forEach(x => b.locks.delete(x)); b.picks.full = []; }
-    el.remove(); renderBuilder();
-  });
+function openChooser(itemIds, occasion) {
+  const log = newLog(todayStr());
+  log.itemIds = [...itemIds]; log.occasion = occasion || '';
+  state.logDraft = { log, isNew: true, routeKey: '#/log/new', slot: 'all', q: '', lookCanvas: null, removeLook: false };
+  go('#/log/new');
 }
 
 // ---------- Saved outfits ----------
 async function renderOutfits() {
   const list = state.outfits;
   $view.innerHTML = `
-    <div class="title-row"><h1>Saved outfits</h1><a class="btn primary sm" href="#/builder">+ Build</a></div>
+    <div class="title-row"><h1>Saved outfits</h1><a class="small" href="#/log/new">Choose a new one</a></div>
     ${list.length ? list.map(o => {
       const its = o.itemIds.map(itemById).filter(Boolean);
       const worn = state.logs.filter(l => l.outfitId === o.id || comboKey(l.itemIds) === comboKey(o.itemIds)).length;
@@ -1858,11 +1798,11 @@ async function renderOutfits() {
         <div class="minirow">${its.map(i => `<a class="mini" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></a>`).join('')}</div>
         <p class="small muted">Worn ${worn} time${worn === 1 ? '' : 's'}${unavailable.length ? ` · ${unavailable.length} item${unavailable.length > 1 ? 's' : ''} not clean` : ''}${its.length < o.itemIds.length ? ' · some items deleted' : ''}</p>
         <div class="row gap wrap">
-          <button class="btn primary sm" data-wear="${o.id}">Wear today</button>
-          <a class="btn ghost sm" href="#/builder/o_${o.id}">Edit</a>
+          <button class="btn primary sm" data-wear="${o.id}">Wear this</button>
+          <a class="btn ghost sm" href="#/log/outfit/${o.id}">Edit</a>
           <button class="btn danger-ghost sm" data-del="${o.id}">Delete</button>
         </div></div>`;
-    }).join('') : '<div class="card soft"><p class="muted">No saved outfits yet. Tap ♡ Save on a suggestion, or build your own.</p></div>'}`;
+    }).join('') : '<div class="card soft"><p class="muted">No saved outfits yet. Tap ♡ on an outfit idea to keep it here.</p></div>'}`;
   fillThumbs($view);
   $view.querySelectorAll('[data-wear]').forEach(b => b.onclick = () => {
     const o = state.outfits.find(x => x.id === b.dataset.wear);
@@ -1880,16 +1820,13 @@ async function renderOutfits() {
 function suggestSettingsHtml() {
   const loc = pref('weatherLoc', DEFAULT_LOC);
   const rd = Number(pref('repeatDays', 14));
-  return `<div class="card">
-    <h2>Weather and suggestions</h2>
-    <p class="small">Weather location: <b>${esc(loc.name)}</b></p>
+  return `    <p class="small">Weather location: <b>${esc(loc.name)}</b></p>
     <div class="row gap wrap"><button class="btn ghost sm" id="wxGps">Use my location</button></div>
-    <div class="row gap mt"><input class="search nomargin" id="wxQ" type="search" placeholder="Or type a town, e.g. Keffi"><button class="btn ghost sm" id="wxFind">Find</button></div>
+    <div class="row gap mt"><input class="search nomargin" id="wxQ" type="search" placeholder="Or type a town"><button class="btn ghost sm" id="wxFind">Find</button></div>
     <div id="wxResults" class="hist"></div>
     <label class="field mt">Avoid repeating items worn in the last
       <select id="repeatDays">${[7, 14, 21, 30].map(n => `<option value="${n}" ${n === rd ? 'selected' : ''}>${n} days</option>`).join('')}</select></label>
-    <button class="link small" id="fbReset">Clear my likes and dislikes (${state.feedback.length})</button>
-  </div>`;
+    <button class="link small" id="fbReset">Clear my likes and dislikes (${state.feedback.length})</button>`;
 }
 function bindSuggestSettings() {
   const setLoc = async loc => {
@@ -1934,6 +1871,7 @@ function bindSuggestSettings() {
 // Phase 4: week planner, trips and packing list, insights
 // =====================================================================
 async function loadP4() {
+  state.sugg = null;
   state.plans = (await db.all('plans')).filter(p => !p.deleted).sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || '').localeCompare(b.createdAt || ''));
   state.trips = (await db.all('trips')).filter(t => !t.deleted).sort((a, b) => a.start.localeCompare(b.start));
 }
@@ -1963,10 +1901,9 @@ function planSuggestions(date, occasion, excludeMains = new Set()) {
 async function renderPlanner() {
   const today = todayStr();
   const days = Array.from({ length: 7 }, (_, i) => addDays(today, i));
-  const upcomingTrips = state.trips.filter(t => t.end >= today);
   $view.innerHTML = `
-    <div class="title-row"><h1>Planner</h1><a class="btn ghost sm" href="#/trips">Trips</a></div>
-    <p class="muted small">Plan outfits for the coming week. On the day, tap “Wear as planned” on the Today screen.</p>
+    ${calTabs('planner')}
+    <p class="muted small">On the day, your planned outfit appears first on Today.</p>
     ${days.map(ds => {
       const ps = plansOn(ds);
       const w = weatherFor(ds);
@@ -1974,11 +1911,10 @@ async function renderPlanner() {
       return `<div class="card planday">
         <div class="title-row"><div><b>${esc(dayLabel(ds))}</b>${trip ? ` <span class="tag">✈ ${esc(trip.name)}</span>` : ''}
           ${w ? `<div class="small muted">${wxIcon(w.code)} ${w.tmax}°C · ${w.rain}% rain</div>` : ''}</div>
-          <a class="btn ${ps.length ? 'ghost' : 'primary'} sm" href="#/plan/new/${ds}">${ps.length ? '+ Add' : 'Plan'}</a></div>
+          <a class="btn ghost sm" href="#/plan/new/${ds}">${ps.length ? '+' : 'Plan'}</a></div>
         ${ps.map(p => planSummaryHtml(p)).join('')}
       </div>`;
-    }).join('')}
-    ${upcomingTrips.length ? `<div class="card soft"><h2>Upcoming trips</h2><div class="hist">${upcomingTrips.map(t => `<a href="#/trip/${t.id}"><span>${esc(t.name)}</span><span class="muted">${fmtDate(t.start)} – ${fmtDate(t.end)}</span></a>`).join('')}</div></div>` : ''}`;
+    }).join('')}`;
   fillThumbs($view);
 }
 
@@ -2016,10 +1952,10 @@ async function renderPlan(arg, arg2) {
     <form id="plForm" class="form" autocomplete="off">
       <label class="field">Date<input type="date" name="date" value="${esc(plan.date)}" min="${todayStr()}"></label>
       ${w ? `<p class="small muted">${wxIcon(w.code)} Forecast ${w.tmax}°C max · ${w.rain}% chance of rain</p>` : ''}
-      <div class="field"><span>Occasion</span><div class="chips" id="occChips">
+      <div class="field"><div class="chips scroll" id="occChips">
         ${occasions.map(o => `<button type="button" class="chip ${plan.occasion === o ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}
       </div></div>
-      <button type="button" class="btn primary block" id="plSuggest">✨ Suggest an outfit</button>
+      <button type="button" class="btn ghost block" id="plSuggest">Suggest an outfit</button>
       ${state.outfits.length ? `<div class="field mt"><span>Saved outfits</span><div class="chips scroll" id="plSaved">${state.outfits.map(o => `<button type="button" class="chip" data-outfit="${o.id}">★ ${esc(o.name)}</button>`).join('')}</div></div>` : ''}
       <div class="field mt"><span>Planned items <span class="muted small" id="selCount"></span></span><div id="selected" class="minirow sel"></div></div>
       <div class="field"><span>Tap items to add or remove</span>
@@ -2046,7 +1982,7 @@ async function renderPlan(arg, arg2) {
     d.sIdx = (d.sIdx + 1) % d.sList.length;
     plan.itemIds = d.sList[d.sIdx].items.map(i => i.id);
     renderSelected(); renderPicker();
-    toast(`Idea ${d.sIdx + 1} of ${d.sList.length} · match ${d.sList[d.sIdx].score} — tap again for another`);
+    toast(`Idea ${d.sIdx + 1} of ${d.sList.length}. Tap again for another.`);
   };
   document.getElementById('plSaved')?.addEventListener('click', e => {
     const b = e.target.closest('[data-outfit]'); if (!b) return;
@@ -2073,6 +2009,7 @@ async function renderPlan(arg, arg2) {
     if (!plan.itemIds.length) { toast('Choose items or tap Suggest.'); return; }
     if (plan.date < todayStr()) { toast('Choose today or a later date.'); return; }
     await putRecord('plans', plan); await loadP4();
+    if (plan.date === todayStr()) state.skipPlan = false;
     state.logDraft = null; toast('Plan saved');
     go(plan.tripId ? `#/trip/${plan.tripId}` : '#/planner');
   };
@@ -2084,27 +2021,6 @@ function defaultOccasionFor(date) {
   return usualOption(parseDay(date).getDay());
 }
 
-// Today: planned outfit card
-function plannedTodayHtml() {
-  const ps = plansOn(todayStr()).filter(p => !p.done);
-  if (!ps.length) return '';
-  return `<div class="card planned">
-    <h2>Planned for today</h2>
-    ${ps.map(p => `${planSummaryHtml(p)}<button class="btn primary block" data-wearplan="${p.id}">Wear as planned</button>`).join('')}
-  </div>`;
-}
-async function wearPlan(id) {
-  const p = state.plans.find(x => x.id === id);
-  if (!p) return;
-  const log = newLog(todayStr());
-  log.itemIds = p.itemIds.filter(i => itemById(i)); log.occasion = p.occasion; log.outfitId = p.outfitId || null;
-  await saveLog(log);
-  p.done = true; p.logId = log.id;
-  await putRecord('plans', p); await loadP4();
-  toast('Logged as today’s outfit');
-  if (pref('askLaundry', true)) await laundrySheet(log.itemIds);
-  route();
-}
 
 // ---------- Trips ----------
 async function renderTrips() {
@@ -2112,17 +2028,16 @@ async function renderTrips() {
   const upcoming = state.trips.filter(t => t.end >= today), past = state.trips.filter(t => t.end < today).reverse();
   const row = t => `<a href="#/trip/${t.id}"><span>${esc(t.name)}</span><span class="muted">${fmtDate(t.start)} – ${fmtDate(t.end)}</span></a>`;
   $view.innerHTML = `
-    <div class="title-row"><a class="back" href="#/planner">‹ Planner</a></div>
-    <h1>Trips</h1>
-    <form class="card form" id="tripForm" autocomplete="off">
-      <h2>New trip</h2>
+    ${calTabs('trips')}
+    ${upcoming.length ? `<div class="card"><h2>Upcoming</h2><div class="hist">${upcoming.map(row).join('')}</div></div>` : ''}
+    <details class="card fold" ${upcoming.length ? '' : 'open'}><summary><b>New trip</b></summary>
+    <form class="form foldbody" id="tripForm" autocomplete="off">
       <label class="field">Trip name<input name="name" required placeholder="e.g. Lagos conference"></label>
       <div class="two"><label class="field">First day<input type="date" name="start" required min="${today}" value="${today}"></label>
       <label class="field">Last day<input type="date" name="end" required min="${today}" value="${addDays(today, 2)}"></label></div>
       <label class="field">Destination <span class="muted small">(optional, for the forecast)</span><input name="dest" placeholder="e.g. Lagos"></label>
       <button class="btn primary block" type="submit">Create trip</button>
-    </form>
-    ${upcoming.length ? `<div class="card"><h2>Upcoming</h2><div class="hist">${upcoming.map(row).join('')}</div></div>` : ''}
+    </form></details>
     ${past.length ? `<div class="card soft"><h2>Past trips</h2><div class="hist">${past.map(row).join('')}</div></div>` : ''}`;
   document.getElementById('tripForm').onsubmit = async e => {
     e.preventDefault();
@@ -2256,8 +2171,8 @@ async function renderInsights() {
   for (const i of inUse) { const c = (i.colours || [])[0]; if (c) colourCounts[c] = (colourCounts[c] || 0) + 1; }
   const byColour = Object.entries(colourCounts).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([c, n]) => ({ label: cap(c), n, sw: COLOUR_HEX[c] }));
 
-  const most = inUse.filter(i => wornCount[i.id]).sort((a, b) => wornCount[b.id] - wornCount[a.id]).slice(0, 10);
-  const least = inUse.slice().sort((a, b) => (wornCount[a.id] || 0) - (wornCount[b.id] || 0) || (a.lastWorn || '').localeCompare(b.lastWorn || '')).slice(0, 10);
+  const most = inUse.filter(i => wornCount[i.id]).sort((a, b) => wornCount[b.id] - wornCount[a.id]).slice(0, 5);
+  const least = inUse.slice().sort((a, b) => (wornCount[a.id] || 0) - (wornCount[b.id] || 0) || (a.lastWorn || '').localeCompare(b.lastWorn || '')).slice(0, 5);
   const idleCut = addDays(today, -idleDays);
   const idle = inUse.filter(i => (i.createdAt || '').slice(0, 10) <= idleCut && (!i.lastWorn || i.lastWorn < idleCut) && !(i.idleSnooze && i.idleSnooze > today));
   const withCost = inUse.filter(i => Number(i.cost) > 0);
@@ -2272,40 +2187,35 @@ async function renderInsights() {
   const itemLink = (i, right) => `<a href="#/item/${i.id}"><span class="hl"><span class="mini xs"><span class="ph" data-key="${esc(i.photoKey || '')}"></span></span>${esc(itemName(i))}</span><span class="muted">${right}</span></a>`;
 
   $view.innerHTML = `
+    <a class="back" href="#/wardrobe">‹ Wardrobe</a>
     <div class="title-row"><h1>Insights</h1>
       <select id="inMonths" class="sel-sm">${[3, 6, 12].map(n => `<option value="${n}" ${n === months ? 'selected' : ''}>Last ${n} months</option>`).join('')}</select></div>
     <div class="stats">
       <div class="stat"><b>${inUse.length}</b><span>items in use</span></div>
-      <div class="stat"><b>${periodLogs.length}</b><span>outfits logged</span></div>
-      <div class="stat"><b>${daysLogged}</b><span>days logged</span></div>
+      <div class="stat"><b>${periodLogs.length}</b><span>outfits worn</span></div>
+      <div class="stat"><b>${daysLogged}</b><span>days recorded</span></div>
     </div>
-    ${value ? `<p class="small muted center">Wardrobe value (items with a cost entered): <b>${naira(value)}</b></p>` : ''}
 
     ${gaps.length ? `<div class="card banner-soft"><h2>Gaps to fill</h2><ul class="plain">${gaps.map(g => `<li>${esc(g)}</li>`).join('')}</ul></div>` : ''}
 
-    <div class="card"><h2>Idle items <span class="small muted">(not worn in ${idleDays} days)</span></h2>
+    ${fold('inIdle', 'Not worn lately', idle.length ? `${idle.length} item${idle.length === 1 ? '' : 's'} not worn in ${idleDays} days` : 'Nothing to show', `
       ${idle.length ? `<div class="idle">${idle.map(i => `<div class="idlerow" data-id="${i.id}">
           <a class="mini" href="#/item/${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div></a>
           <div class="idlemeta"><b class="small">${esc(itemName(i))}</b><span class="small muted">${i.lastWorn ? 'Last worn ' + fmtDate(i.lastWorn) : 'Never worn'}</span>
             <div class="row gap wrap"><button class="btn ghost xs" data-idle="keep">Keep</button><button class="btn ghost xs" data-idle="give">Give away</button><button class="btn ghost xs" data-idle="sell">Sell</button></div></div>
         </div>`).join('')}</div>` : '<p class="small muted">No idle items. Everything is getting worn.</p>'}
       <label class="field mt small">Count an item as idle after
-        <select id="idleDays">${[30, 60, 90, 180].map(n => `<option value="${n}" ${n === idleDays ? 'selected' : ''}>${n} days</option>`).join('')}</select></label>
-    </div>
-
-    <div class="card"><h2>Most worn</h2>${most.length ? `<div class="hist">${most.map(i => itemLink(i, `${wornCount[i.id]}×`)).join('')}</div>` : '<p class="small muted">Log some outfits to see this.</p>'}</div>
-    <div class="card"><h2>Least worn</h2>${least.length ? `<div class="hist">${least.map(i => itemLink(i, `${wornCount[i.id] || 0}×`)).join('')}</div>` : '<p class="small muted">No items yet.</p>'}</div>
-
-    <div class="card"><h2>Cost per wear</h2>
-      ${cpw.length ? `<p class="small muted">Highest first — wear these more to get your money’s worth.</p><div class="hist">${cpw.slice(0, 10).map(({ i, v }) => itemLink(i, `${naira(v)} · ${i.timesWorn || 0}×`)).join('')}</div>`
-        : '<p class="small muted">Add a cost to items (Edit › More details) to see this.</p>'}</div>
-
-    ${byOcc.length ? `<div class="card"><h2>Occasions this month</h2>${bars(byOcc)}</div>` : ''}
-    <div class="card"><h2>Wardrobe mix</h2>
+        <select id="idleDays">${[30, 60, 90, 180].map(n => `<option value="${n}" ${n === idleDays ? 'selected' : ''}>${n} days</option>`).join('')}</select></label>`)}
+    ${periodLogs.length ? fold('inWorn', 'Most and least worn', most[0] ? `Most worn: ${itemName(most[0])}` : '', `
+      <p class="small muted">Most worn</p><div class="hist">${most.map(i => itemLink(i, `${wornCount[i.id]}×`)).join('')}</div>
+      <p class="small muted mt">Least worn</p><div class="hist">${least.map(i => itemLink(i, `${wornCount[i.id] || 0}×`)).join('')}</div>`) : ''}
+    ${cpw.length ? fold('inCost', 'Cost per wear', `Clothes with a cost: ${naira(value)} in total`, `
+      <p class="small muted">Highest first. Wear these more to get your money’s worth.</p><div class="hist">${cpw.slice(0, 10).map(({ i, v }) => itemLink(i, `${naira(v)} · ${i.timesWorn || 0}×`)).join('')}</div>`) : ''}
+    ${byOcc.length ? fold('inOcc', 'What you dressed for this month', byOcc[0].label + ' most often', bars(byOcc)) : ''}
+    ${inUse.length ? fold('inMix', 'Wardrobe mix', 'By type, formality and colour', `
       <p class="small muted">By type</p>${bars(bySlot)}
       <p class="small muted mt">By formality</p>${bars(byForm)}
-      ${byColour.length ? `<p class="small muted mt">By main colour</p>${bars(byColour)}` : ''}
-    </div>`;
+      ${byColour.length ? `<p class="small muted mt">By main colour</p>${bars(byColour)}` : ''}`) : ''}`;
   fillThumbs($view);
   document.getElementById('inMonths').onchange = e => { setPref('insightMonths', Number(e.target.value)); renderInsights(); };
   document.getElementById('idleDays').onchange = e => { setPref('idleDays', Number(e.target.value)); renderInsights(); };
@@ -2361,8 +2271,6 @@ if ('serviceWorker' in navigator) {
   });
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e)));
 }
-
-document.getElementById('ver').textContent = 'v' + APP_VERSION;
 
 (async function start() {
   await loadItems();

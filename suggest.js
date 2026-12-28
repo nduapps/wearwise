@@ -211,13 +211,13 @@ export function scoreOutfit(items, ctx, lo, hi, wc) {
 }
 
 // Alternatives for one slot of an outfit, best first.
-export function alternatives(outfit, slot, ctx) {
+export function alternatives(outfit, slot, ctx, id) {
   const [lo, hi] = rangeFor(ctx.occasion);
   const wc = weatherClass(ctx.weather);
-  const current = outfit.items.find(i => i.slot === slot);
+  const current = id ? outfit.items.find(i => i.id === id) : outfit.items.find(i => i.slot === slot);
   const rest = outfit.items.filter(i => i !== current);
   const res = suggest({ ...ctx, locked: [] });
-  const options = (res.pool[slot] || []).filter(i => !current || i.id !== current.id);
+  const options = (res.pool[slot] || []).filter(i => !outfit.items.some(x => x.id === i.id) && !(slot === 'accessory' && current && i.category !== current.category));
   return options.map(o => {
     const items = sortItems([...rest, o]);
     return { items, key: comboKey(items.map(i => i.id)), ...scoreOutfit(items, ctx, lo, hi, wc) };
