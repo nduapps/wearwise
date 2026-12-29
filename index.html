@@ -22,6 +22,14 @@
   <meta name="apple-mobile-web-app-title" content="WearWise">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <link rel="stylesheet" href="styles.css">
+  <link rel="modulepreload" href="app.js">
+  <link rel="modulepreload" href="db.js">
+  <link rel="modulepreload" href="cloud.js">
+  <link rel="modulepreload" href="image.js">
+  <link rel="modulepreload" href="suggest.js">
+  <link rel="modulepreload" href="buy.js">
+  <link rel="modulepreload" href="plan.js">
+  <link rel="modulepreload" href="firebase-config.js">
 </head>
 <body>
   <div id="app">
@@ -29,7 +37,7 @@
       <a href="#/today" class="brand"><img src="icons/icon-192.png" alt="" width="28" height="28">WearWise</a>
       <a href="#/settings" class="gear" aria-label="Settings">⚙︎</a>
     </header>
-    <main id="view"><p class="muted center" style="margin-top:40vh">Loading…</p></main>
+    <main id="view"><div class="opening" role="status"><p class="muted">Opening your wardrobe…</p><i></i><i class="tall"></i><i></i></div></main>
     <nav class="tabbar">
       <a href="#/today" data-tab="today"><span>🏠</span>Today</a>
       <a href="#/wardrobe" data-tab="wardrobe"><span>👔</span>Wardrobe</a>

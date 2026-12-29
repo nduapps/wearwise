@@ -18,7 +18,8 @@ export const cloud = {
   onChange(fn) { this._listeners.push(fn); },
   _emit() { this._listeners.forEach(fn => { try { fn(this.user); } catch (e) { console.error(e); } }); },
 
-  async init() {
+  init() { return (this._starting = this._init()); },
+  async _init() {
     if (!this.configured) return;
     try {
       const [appMod, authMod, fsMod] = await Promise.all([
@@ -51,6 +52,7 @@ export const cloud = {
   },
 
   async signIn() {
+    if (!this._fb && !this.ready) await this._starting;
     if (!this._fb) throw new Error('Cloud sign-in is not available right now. Check your internet connection.');
     const { authMod, auth } = this._fb;
     const provider = new authMod.GoogleAuthProvider();

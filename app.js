@@ -9,7 +9,7 @@ import { suggest, pickDistinct, mainOf, alternatives, comboKey, OPTION_LIST, SAM
 import { buyCheck, seenBefore } from './buy.js';
 import { PREMIUM } from './plan.js';
 
-export const APP_VERSION = '4.4.0';
+export const APP_VERSION = '4.4.1';
 
 // ---------- Reference lists ----------
 const CATEGORIES = [
@@ -317,6 +317,13 @@ async function route() {
   try { await fn(...args); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
 }
 window.addEventListener('hashchange', route);
+// Redraws after news from the cloud, but never while the person is filling something in.
+async function refreshScreen() {
+  if (document.querySelector('.sheet-wrap') || /^#\/(editor|edit|log|plan|trip|check|wish|buy|options)/.test(location.hash) || $app.classList.contains('gate')) return;
+  const y = window.scrollY;
+  await route();
+  window.scrollTo(0, y);
+}
 if (new URLSearchParams(location.search).get('app') === 'android') setPref('androidApp', true);
 
 // ---------- Today ----------
@@ -325,7 +332,8 @@ async function renderToday() {
   const laundry = state.items.filter(i => i.status === 'laundry').length;
   const today = todayStr();
   const todays = logsOn(today), noPlace = todays.filter(l => !l.place).pop();
-  const name = cloud.user?.name ? ', ' + esc(cap(cloud.user.name.split(' ')[0])) : '';
+  const who = cloud.user?.name || pref('signedIn', '') || '';
+  const name = who && !who.includes('@') ? ', ' + esc(cap(who.split(' ')[0])) : '';
   $view.innerHTML = `
     <section class="hero">
       <p class="muted small">${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}<span id="wxLine">${wxLineHtml()}</span></p>
@@ -1147,13 +1155,15 @@ async function renderSettings() {
     } catch {}
   }
   const u = cloud.user;
+  const connecting = !u && !cloud.ready && !!pref('signedIn', '');
   $view.innerHTML = `
     <h1>Settings</h1>
     <a class="card fold linkrow" href="#/options"><span><b>What I dress for</b><small class="muted">${esc(optionsOn().join(', '))}</small></span></a>
-    ${fold('sAcc', 'Account and sync', !cloud.configured ? 'This phone only' : u ? u.email : 'Not signed in', `${!cloud.configured ? '<p class="muted small">Cloud sync is not set up. Everything is saved on this phone only.</p>'
+    ${fold('sAcc', 'Account and sync', !cloud.configured ? 'This phone only' : u ? u.email : connecting ? 'Connecting…' : 'Not signed in', `${!cloud.configured ? '<p class="muted small">Cloud sync is not set up. Everything is saved on this phone only.</p>'
         : u ? `<p>Signed in as <b>${esc(u.name || u.email)}</b><br><span class="muted small">${esc(u.email)}</span></p>
                <p class="muted small">Item details and outfit options sync to your account. Photos stay on this phone.</p>
                <div class="row gap wrap"><button class="btn ghost sm" id="syncBtn">Sync now</button><button class="btn ghost sm" id="outBtn">Sign out</button></div>`
+        : connecting ? '<p class="muted small">Connecting to your account…</p>'
         : `<p class="muted small">Sign in with Google to keep your item details safe if you change phones.</p>
            <button class="btn primary sm" id="inBtn">Sign in with Google</button>`}`)}
     ${fold('sWx', 'Weather and suggestions', pref('weatherLoc', DEFAULT_LOC).name, suggestSettingsHtml())}
@@ -1222,6 +1232,7 @@ function typeDeleteSheet(title, body) {
 }
 
 async function deleteEverything() {
+  if (!cloud.user && !cloud.ready && pref('signedIn', '')) { toast('Still connecting to your account. Try again in a moment.', 4000); return; }
   const u = cloud.user;
   if (u && !navigator.onLine) { toast('Connect to the internet first, so your account can be deleted too.', 4000); return; }
   const ok = await typeDeleteSheet(u ? 'Delete your account and data?' : 'Delete everything on this phone?',
@@ -1257,21 +1268,25 @@ async function syncNow(manual) {
   if (!cloud.user || cloud.deleting) return;
   try {
     if (manual) toast('Syncing…');
+    const before = JSON.stringify(pref('options', null));
     await syncOptions();
-    await mergeCol('items', await db.allItems(), r => db.putItem(r));
-    await mergeCol('wearLogs', await db.allLogs(), r => db.putLog(r));
-    await mergeCol('outfits', await db.all('outfits'), r => db.put('outfits', r));
-    await mergeCol('feedback', await db.all('feedback'), r => db.put('feedback', r));
-    await mergeCol('plans', await db.all('plans'), r => db.put('plans', r));
-    await mergeCol('wishlist', (await db.getMeta('wishlist')) || [], putWishLocal);
-    await mergeCol('trips', await db.all('trips'), r => db.put('trips', r));
-    await loadP4();
-    await loadP3();
-    await loadItems();
-    await loadLogs();
-    await recalcWear();
-    if (manual) toast('Sync complete');
-    route();
+    let news = 0;
+    news += await mergeCol('items', await db.allItems(), r => db.putItem(r));
+    news += await mergeCol('wearLogs', await db.allLogs(), r => db.putLog(r));
+    news += await mergeCol('outfits', await db.all('outfits'), r => db.put('outfits', r));
+    news += await mergeCol('feedback', await db.all('feedback'), r => db.put('feedback', r));
+    news += await mergeCol('plans', await db.all('plans'), r => db.put('plans', r));
+    news += await mergeCol('wishlist', (await db.getMeta('wishlist')) || [], putWishLocal);
+    news += await mergeCol('trips', await db.all('trips'), r => db.put('trips', r));
+    if (news || before !== JSON.stringify(pref('options', null))) {
+      await loadP4();
+      await loadP3();
+      await loadItems();
+      await loadLogs();
+      await recalcWear();
+      if (!manual) await refreshScreen();
+    }
+    if (manual) { toast('Sync complete'); route(); }
     settleOptions();
   } catch (e) {
     console.warn(e);
@@ -1283,14 +1298,16 @@ async function mergeCol(col, local, putLocal) {
   const remote = await cloud.pullCol(col);
   const localMap = new Map(local.map(i => [i.id, i]));
   const remoteMap = new Map(remote.map(i => [i.id, i]));
+  let changed = 0;
   for (const r of remote) {
     const l = localMap.get(r.id);
-    if (!l || (r.updatedAt || '') > (l.updatedAt || '')) await putLocal(r);
+    if (!l || (r.updatedAt || '') > (l.updatedAt || '')) { await putLocal(r); changed++; }
   }
   for (const l of local) {
     const r = remoteMap.get(l.id);
     if (!r || (l.updatedAt || '') > (r.updatedAt || '')) cloud.pushDoc(col, l);
   }
+  return changed;
 }
 
 // ---------- Sign-in gate ----------
@@ -1962,6 +1979,7 @@ async function renderSuggestBox() {
 const matchWord = n => n >= 85 ? 'Great match' : n >= 65 ? 'Good match' : 'Fair match';
 
 function nextIdea() {
+  if (!state.sugg) { renderSuggestBox(); return; } // the wardrobe has just changed
   const s = state.sugg;
   s.i++; s.seen = {};
   if (s.i >= s.ideas.length) { s.i = 0; toast('That was the last idea. Starting again.'); }
@@ -1970,6 +1988,7 @@ function nextIdea() {
 
 // Replace one item of the idea on screen with the next best choice for the same place.
 function swapItem(id) {
+  if (!state.sugg) { renderSuggestBox(); return; }
   const s = state.sugg, c = s.ideas[s.i], old = c.items.find(x => x.id === id);
   const place = old.slot === 'accessory' ? old.category : old.slot;
   const seen = s.seen[place] || (s.seen[place] = new Set());
@@ -2535,23 +2554,23 @@ if ('serviceWorker' in navigator) {
   await loadP4();
   checkOldOptions();
   if (!cloud.configured) { enterApp(); return; }
-  let first = true;
+  // Show the wardrobe on this phone straight away. Google sign-in and sync catch up in the background.
+  const signedIn = pref('signedIn', null); // name of the signed-in person, '' after signing out, null if not known yet
+  if (pref('skipSignIn', false) || signedIn || (signedIn === null && state.items.length)) enterApp(); else renderSignIn();
   cloud.onChange(user => {
     if (user) {
+      const news = pref('signedIn', null) !== (user.name || user.email);
       setPref('skipSignIn', false);
-      if (first || $app.classList.contains('gate')) enterApp();
+      setPref('signedIn', user.name || user.email);
+      if ($app.classList.contains('gate')) enterApp();
+      else if (news || location.hash === '#/settings') refreshScreen();
       syncNow(false);
-    } else if (!pref('skipSignIn', false)) {
-      renderSignIn();
-    } else if (first) {
-      enterApp();
-    } else {
-      route();
-      settleOptions();
+      return;
     }
-    first = false;
+    if (!cloud._fb && !$app.classList.contains('gate')) { refreshScreen(); return; } // no connection to Google: carry on with what is on the phone
+    if (cloud._fb) setPref('signedIn', '');
+    if (!pref('skipSignIn', false)) renderSignIn();
+    else { refreshScreen(); settleOptions(); }
   });
   cloud.init();
-  // If Firebase is slow or offline, don't keep the user waiting.
-  setTimeout(() => { if (first) { first = false; enterApp(); } }, 4000);
 })();

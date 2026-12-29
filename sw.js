@@ -1,5 +1,5 @@
 // WearWise service worker — keeps the app working offline.
-const VERSION = '4.4.0';
+const VERSION = '4.4.1';
 const SHELL = `wearwise-shell-${VERSION}`;
 const RUNTIME = 'wearwise-runtime-v1'; // libraries and background-removal model (versioned URLs, kept across updates)
 
@@ -37,11 +37,13 @@ self.addEventListener('fetch', event => {
       return;
     }
     if (url.pathname.endsWith('/firebase-config.js')) {
-      // Always try the latest settings first, so pasting Firebase details takes effect without a new version.
-      event.respondWith(fetch(req, { cache: 'no-store' }).then(res => {
-        if (res.ok) { const copy = res.clone(); caches.open(SHELL).then(c => c.put('./firebase-config.js', copy)); }
+      // Start with the saved settings so opening never waits for the network. New settings are fetched for the next start.
+      const latest = fetch(req, { cache: 'no-store' }).then(async res => {
+        if (res.ok) await (await caches.open(SHELL)).put('./firebase-config.js', res.clone());
         return res;
-      }).catch(() => caches.match('./firebase-config.js')));
+      });
+      event.waitUntil(latest.catch(() => {}));
+      event.respondWith(caches.match('./firebase-config.js').then(r => r || latest));
       return;
     }
     event.respondWith(caches.match(req, { ignoreSearch: true }).then(r => r || fetch(req)));
