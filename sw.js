@@ -1,13 +1,13 @@
 // WearWise service worker — keeps the app working offline.
-const VERSION = '4.5.0';
+const VERSION = '4.5.1';
 const SHELL = `wearwise-shell-${VERSION}`;
-const RUNTIME = 'wearwise-runtime-v1'; // libraries and background-removal model (versioned URLs, kept across updates)
+const RUNTIME = 'wearwise-runtime-v1'; // libraries (versioned URLs, kept across updates). The background tool has its own store: see background.js
 
 const SHELL_FILES = [
-  './', './index.html', './styles.css', './app.js', './db.js', './image.js', './suggest.js', './buy.js', './plan.js', './clothes.js', './region.js', './backup.js', './cloud.js', './firebase-config.js',
+  './', './index.html', './styles.css', './app.js', './db.js', './image.js', './suggest.js', './buy.js', './plan.js', './clothes.js', './region.js', './backup.js', './background.js', './bg/worker.js', './bg/ort.js', './bg/ort-loader.js', './cloud.js', './firebase-config.js',
   './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png'
 ];
-const CDN_HOSTS = ['www.gstatic.com', 'cdn.jsdelivr.net', 'staticimgly.com'];
+const CDN_HOSTS = ['www.gstatic.com'];
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(SHELL).then(c => c.addAll(SHELL_FILES.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
@@ -17,6 +17,9 @@ self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
     await Promise.all(keys.filter(k => k.startsWith('wearwise-shell-') && k !== SHELL).map(k => caches.delete(k)));
+    // Clear out the background tool used up to 4.5.0, which could take 40 MB.
+    const old = await caches.open(RUNTIME);
+    for (const r of await old.keys()) if (/staticimgly|jsdelivr/.test(r.url)) await old.delete(r);
     await self.clients.claim();
   })());
 });

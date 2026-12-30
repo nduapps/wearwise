@@ -11,8 +11,9 @@ import { PREMIUM } from './plan.js';
 import { SLOT_OF, USUAL_FORMALITY, USUAL_WEATHER, clothesFor, clothesLabel, fabricsFor } from './clothes.js';
 import { guessCountry, defaultsFor, isCountry, isCurrency, weekStart, countryName, countryList, currencyList, formatMoney, symbolOf } from './region.js';
 import { makeBackup, openBackup, restoreBackup } from './backup.js';
+import { prepareBackground } from './background.js';
 
-export const APP_VERSION = '4.5.0';
+export const APP_VERSION = '4.5.1';
 
 // ---------- Reference lists ----------
 const SLOTS = [['top', 'Tops'], ['bottom', 'Bottoms'], ['full', 'Full outfits'], ['outer', 'Outer layers'], ['footwear', 'Footwear'], ['accessory', 'Accessories']];
@@ -581,6 +582,12 @@ function currentCanvas(d) {
   return applyEdits(base, d.rotation, d.crop);
 }
 
+// Says what went wrong, and what to do about it.
+const bgProblem = e => !navigator.onLine && e.code === 'download' ? 'You are offline. The background tool has to download once first.'
+  : e.code === 'download' ? 'The background tool did not finish downloading. Tap again and it will carry on from where it stopped.'
+  : e.code === 'nothing' ? 'WearWise could not find the item in this photo. Try a plainer background or better light.'
+  : e.code === 'old' ? 'This browser is too old to remove backgrounds. Update it and try again.'
+  : `This phone could not remove the background. Close other apps and try again. (${String(e.message).slice(0, 80)})`;
 async function runBgRemoval() {
   const d = state.draft;
   if (!d || !d.source || d.busy) return;
@@ -588,9 +595,8 @@ async function runBgRemoval() {
   d.busy = true;
   updateBgUi('Removing background…');
   try {
-    const firstTime = !pref('bgReady', false);
     d.cut = await removeBackground(d.source, (p) => {
-      if (firstTime) updateBgUi(`Downloading background tool… ${Math.round(p * 100)}%`);
+      if (state.draft === d) updateBgUi(p < 1 ? `Downloading background tool… ${Math.round(p * 100)}%` : 'Removing background…');
     });
     setPref('bgReady', true);
     if (state.draft === d) {
@@ -598,11 +604,11 @@ async function runBgRemoval() {
       d.crop = { top: 0, bottom: 0, left: 0, right: 0 };
     }
   } catch (e) {
-    console.error(e);
-    toast(navigator.onLine ? 'Background removal failed. The original photo will be used.' : 'You are offline. Background removal needs a one-time download first.', 4000);
+    console.warn(e);
+    toast(bgProblem(e), 6000);
   }
   d.busy = false;
-  if (state.draft === d && location.hash.startsWith('#/editor')) { refreshPreview(); }
+  if (state.draft === d && document.getElementById('bgStatus')) refreshPreview();
 }
 
 function updateBgUi(msg) {
@@ -634,7 +640,7 @@ function refreshPreview() {
     bgBtn.textContent = d.useCut && d.cut ? 'Use original photo' : 'Remove background';
     bgBtn.disabled = d.busy;
   }
-  updateBgUi(d.busy ? document.getElementById('bgStatus')?.textContent : (!pref('bgReady', false) && !(d.useCut && d.cut) ? 'First use downloads about 40 MB once. Wi-Fi recommended.' : ''));
+  updateBgUi(d.busy ? document.getElementById('bgStatus')?.textContent : (!pref('bgReady', false) && !(d.useCut && d.cut) ? 'First use downloads about 8 MB once.' : ''));
 }
 
 function chipGroupHtml(key, options, multi) {
@@ -1194,8 +1200,8 @@ async function renderSettings() {
     ${fold('sWx', 'Country, weather and suggestions', [countryName(region().country), symbolOf(region().currency), pref('weatherLoc', null)?.name || 'no town yet'].join(' · '), suggestSettingsHtml())}
     ${fold('sRem', 'Reminder and laundry', pref('reminderOn', true) ? `Reminder at ${pref('reminderTime', '21:00')}` : 'Reminder off', reminderSettingsHtml())}
     ${fold('sPho', 'Photos', pref('autoBg', true) ? 'Backgrounds removed automatically' : 'Backgrounds kept', `<label class="toggle"><input type="checkbox" id="autoBg" ${pref('autoBg', true) ? 'checked' : ''}> Remove backgrounds automatically</label>
-      <p class="muted small">${pref('bgReady', false) ? 'Background tool is downloaded and works offline.' : 'The background tool downloads once (about 40 MB) the first time you use it.'}</p>
-      ${!pref('bgReady', false) ? '<button class="btn ghost sm" id="dlBg">Download it now (Wi-Fi)</button>' : ''}`)}
+      <p class="muted small">${pref('bgReady', false) ? 'Background tool is downloaded and works offline.' : 'The background tool downloads once (about 8 MB) the first time you use it.'}</p>
+      ${!pref('bgReady', false) ? '<button class="btn ghost sm" id="dlBg">Download it now</button>' : ''}`)}
     ${isAndroidApp() ? '' : fold('sPlan', 'Free and Premium', PREMIUM.on ? 'You are on the free plan' : 'Everything is free for now', `
       <table class="plans"><thead><tr><th></th><th>Free</th><th>Premium</th></tr></thead><tbody>
         <tr><td>Clothes, outfit ideas, calendar and trips</td><td>No limit</td><td>No limit</td></tr>
@@ -1228,11 +1234,9 @@ async function renderSettings() {
   document.getElementById('dlBg')?.addEventListener('click', async e => {
     const btn = e.target; btn.disabled = true; btn.textContent = 'Downloading…';
     try {
-      const c = document.createElement('canvas'); c.width = c.height = 64;
-      const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 64, 64); ctx.fillStyle = '#123'; ctx.fillRect(16, 16, 32, 32);
-      await removeBackground(c, p => { btn.textContent = `Downloading… ${Math.round(p * 100)}%`; });
+      await prepareBackground(p => { btn.textContent = `Downloading… ${Math.round(p * 100)}%`; });
       setPref('bgReady', true); toast('Background tool ready'); renderSettings();
-    } catch (err) { console.error(err); toast('Download failed. Try again on Wi-Fi.', 4000); btn.disabled = false; btn.textContent = 'Download it now (Wi-Fi)'; }
+    } catch (err) { console.warn(err); toast(bgProblem(err), 6000); btn.disabled = false; btn.textContent = 'Download it now'; }
   });
   bindInstall();
 }

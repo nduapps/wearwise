@@ -1,7 +1,6 @@
 // Photo handling: load, background removal, rotate/crop, colour detection, compression.
 
-const BG_LIB = 'https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm';
-const BG_DATA = 'https://staticimgly.com/@imgly/background-removal-data/1.7.0/dist/';
+import { cutOut } from './background.js';
 
 export const MAX_WORK = 1200;   // working size while editing
 export const MAX_SAVE = 800;    // saved photo, longest side
@@ -29,22 +28,8 @@ export function canvasToBlob(canvas, type, quality) {
   return new Promise(resolve => canvas.toBlob(b => resolve(b), type, quality));
 }
 
-let bgModule = null;
 export async function removeBackground(canvas, onProgress) {
-  if (!bgModule) bgModule = await import(BG_LIB);
-  const input = await canvasToBlob(canvas, 'image/png');
-  const fn = bgModule.removeBackground || bgModule.default;
-  const out = await fn(input, {
-    publicPath: BG_DATA,
-    model: 'isnet_quint8',
-    output: { format: 'image/png' },
-    progress: (key, current, total) => { if (onProgress && total) onProgress(current / total, key); }
-  });
-  const img = await createImageBitmap(out);
-  const c = document.createElement('canvas');
-  c.width = img.width; c.height = img.height;
-  c.getContext('2d').drawImage(img, 0, 0);
-  return trimTransparent(c);
+  return trimTransparent(await cutOut(canvas, onProgress));
 }
 
 // Crop away empty transparent space around a cut-out item, leaving a small margin.
