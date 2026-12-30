@@ -2,18 +2,18 @@
 import { db } from './db.js';
 import { cloud } from './cloud.js';
 import {
-  loadImageFile, removeBackground, applyEdits, compress, detectColours,
+  loadImageFile, removeBackground, trimTransparent, applyEdits, compress, detectColours,
   COLOURS, COLOUR_HEX, MAX_SAVE, THUMB
 } from './image.js';
-import { suggest, pickDistinct, mainOf, alternatives, comboKey, OPTION_LIST, SAME_AS, sameOccasion } from './suggest.js';
+import { suggest, pickDistinct, mainOf, alternatives, matesOf, comboKey, OPTION_LIST, SAME_AS, sameOccasion } from './suggest.js';
 import { buyCheck, seenBefore } from './buy.js';
 import { PREMIUM } from './plan.js';
-import { SLOT_OF, USUAL_FORMALITY, USUAL_WEATHER, clothesFor, clothesLabel, fabricsFor } from './clothes.js';
+import { TRADITIONAL, SLOT_OF, USUAL_FORMALITY, USUAL_WEATHER, clothesFor, clothesLabel, fabricsFor } from './clothes.js';
 import { guessCountry, defaultsFor, isCountry, isCurrency, weekStart, countryName, countryList, currencyList, formatMoney, symbolOf } from './region.js';
 import { makeBackup, openBackup, restoreBackup } from './backup.js';
 import { prepareBackground } from './background.js';
 
-export const APP_VERSION = '4.5.1';
+export const APP_VERSION = '4.6.0';
 
 // ---------- Reference lists ----------
 const SLOTS = [['top', 'Tops'], ['bottom', 'Bottoms'], ['full', 'Full outfits'], ['outer', 'Outer layers'], ['footwear', 'Footwear'], ['accessory', 'Accessories']];
@@ -595,10 +595,12 @@ async function runBgRemoval() {
   d.busy = true;
   updateBgUi('Removing background…');
   try {
-    d.cut = await removeBackground(d.source, (p) => {
+    const source = d.source, done = await removeBackground(source, (p) => {
       if (state.draft === d) updateBgUi(p < 1 ? `Downloading background tool… ${Math.round(p * 100)}%` : 'Removing background…');
     });
     setPref('bgReady', true);
+    if (d.source !== source) { d.busy = false; return runBgRemoval(); } // the photo was changed meanwhile
+    d.full = done.full; d.cut = done.cut;
     if (state.draft === d) {
       d.useCut = true;
       d.crop = { top: 0, bottom: 0, left: 0, right: 0 };
@@ -609,6 +611,96 @@ async function runBgRemoval() {
   }
   d.busy = false;
   if (state.draft === d && document.getElementById('bgStatus')) refreshPreview();
+}
+
+// Correcting a cut-out by hand: rub out what was left behind, bring back what was lost.
+function touchUp(d) {
+  const none = { top: 0, bottom: 0, left: 0, right: 0 }, turn = ((d.rotation % 360) + 360) % 360;
+  const photo = applyEdits(d.source, turn, none), W = photo.width, H = photo.height;
+  let mask = applyEdits(d.full, turn, none), mode = 'out', before = [], stroke = null, pinch = null, zoom = { s: 1, x: 0, y: 0 }, queued = false;
+  const fingers = new Map();
+  const el = document.createElement('div');
+  el.className = 'touch';
+  el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', 'Touch up');
+  el.innerHTML = `<div class="title-row"><h2>Touch up</h2><button class="btn ghost sm" data-a="undo" disabled>Undo</button></div>
+    <p class="small muted" id="tuHint"></p>
+    <div class="tustage"><canvas width="${W}" height="${H}"></canvas></div>
+    <div class="two"><button class="btn" data-mode="out">Rub out</button><button class="btn" data-mode="in">Bring back</button></div>
+    <label class="field">Brush size<input type="range" id="tuSize" min="8" max="70" value="26"></label>
+    <div class="two"><button class="btn ghost" data-a="cancel">Cancel</button><button class="btn primary" data-a="done">Done</button></div>`;
+  const stage = el.querySelector('.tustage'), view = el.querySelector('canvas'), v = view.getContext('2d'), size = el.querySelector('#tuSize');
+  const copy = c => { const o = document.createElement('canvas'); o.width = W; o.height = H; o.getContext('2d').drawImage(c, 0, 0); return o; };
+  // What stays is shown in full, what goes is shown faintly so it can be found again.
+  const draw = () => {
+    queued = false;
+    v.globalCompositeOperation = 'source-over'; v.globalAlpha = 1; v.clearRect(0, 0, W, H); v.drawImage(photo, 0, 0);
+    v.globalCompositeOperation = 'destination-in'; v.drawImage(mask, 0, 0);
+    v.globalCompositeOperation = 'destination-over'; v.globalAlpha = 0.22; v.drawImage(photo, 0, 0);
+  };
+  const redraw = () => { if (!queued) { queued = true; requestAnimationFrame(draw); } };
+  const place = () => {
+    const k = Math.min(stage.clientWidth / W, stage.clientHeight / H), w = W * k, h = H * k;
+    view.style.width = w + 'px'; view.style.height = h + 'px';
+    const mx = Math.max(0, (w * zoom.s - stage.clientWidth) / 2), my = Math.max(0, (h * zoom.s - stage.clientHeight) / 2);
+    zoom.x = Math.min(mx, Math.max(-mx, zoom.x)); zoom.y = Math.min(my, Math.max(-my, zoom.y));
+    view.style.transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`;
+  };
+  const setMode = m => {
+    mode = m;
+    el.querySelectorAll('[data-mode]').forEach(b => { b.classList.toggle('primary', b.dataset.mode === m); b.classList.toggle('ghost', b.dataset.mode !== m); b.setAttribute('aria-pressed', b.dataset.mode === m); });
+    el.querySelector('#tuHint').textContent = `${m === 'out' ? 'Rub over anything that should not be there.' : 'Rub over the faint parts you want back.'} Use two fingers to zoom in.`;
+  };
+  const undoBtn = el.querySelector('[data-a=undo]');
+  const undo = () => { if (before.length) mask = before.pop(); undoBtn.disabled = !before.length; redraw(); };
+  const point = e => { const r = view.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height, w: Number(size.value) * W / r.width }; };
+  const paint = (a, b) => {
+    const c = mask.getContext('2d');
+    c.globalCompositeOperation = mode === 'out' ? 'destination-out' : 'source-over';
+    c.strokeStyle = '#fff'; c.lineCap = 'round'; c.lineWidth = b.w;
+    c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x + 0.01, b.y); c.stroke();
+    c.globalCompositeOperation = 'source-over';
+    redraw();
+  };
+  const spread = () => { const [a, b] = [...fingers.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+  stage.onpointerdown = e => {
+    e.preventDefault(); stage.setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (fingers.size === 1) {
+      before.push(copy(mask)); if (before.length > 8) before.shift();
+      undoBtn.disabled = false; stroke = point(e); paint(stroke, stroke);
+    } else if (fingers.size === 2) {
+      if (stroke) { stroke = null; undo(); } // the first finger was the start of a zoom, not a rub
+      pinch = { ...spread(), z: { ...zoom } };
+    }
+  };
+  stage.onpointermove = e => {
+    if (!fingers.has(e.pointerId)) return;
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && fingers.size === 2) {
+      const n = spread(), r = stage.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      const s = Math.min(6, Math.max(1, pinch.z.s * n.d / pinch.d)), k = s / pinch.z.s;
+      zoom = { s, x: n.x - cx - (pinch.x - cx - pinch.z.x) * k, y: n.y - cy - (pinch.y - cy - pinch.z.y) * k };
+      place();
+    } else if (stroke) { const p = point(e); paint(stroke, p); stroke = p; }
+  };
+  stage.onpointerup = stage.onpointercancel = e => { fingers.delete(e.pointerId); stroke = null; if (!fingers.size) pinch = null; };
+  const close = () => { el.remove(); document.body.classList.remove('noscroll'); window.removeEventListener('resize', place); window.removeEventListener('hashchange', close); };
+  el.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.mode) setMode(b.dataset.mode);
+    else if (b.dataset.a === 'undo') undo();
+    else if (b.dataset.a === 'cancel') close();
+    else if (b.dataset.a === 'done') {
+      const out = copy(photo), c = out.getContext('2d');
+      c.globalCompositeOperation = 'destination-in'; c.drawImage(mask, 0, 0);
+      d.full = applyEdits(out, (360 - turn) % 360, none); d.cut = trimTransparent(d.full);
+      d.crop = { ...none }; document.querySelectorAll('#cropPanel input').forEach(r => { r.value = 0; });
+      close(); refreshPreview();
+    }
+  });
+  document.body.appendChild(el); document.body.classList.add('noscroll');
+  window.addEventListener('resize', place); window.addEventListener('hashchange', close);
+  setMode('out'); place(); draw();
 }
 
 function updateBgUi(msg) {
@@ -639,6 +731,8 @@ function refreshPreview() {
   if (bgBtn) {
     bgBtn.textContent = d.useCut && d.cut ? 'Use original photo' : 'Remove background';
     bgBtn.disabled = d.busy;
+    const tu = document.getElementById('tuBtn');
+    if (tu) tu.hidden = !(d.useCut && d.cut && d.full);
   }
   updateBgUi(d.busy ? document.getElementById('bgStatus')?.textContent : (!pref('bgReady', false) && !(d.useCut && d.cut) ? 'First use downloads about 8 MB once.' : ''));
 }
@@ -749,6 +843,7 @@ async function renderEditor() {
       ${d.source ? `
       <div class="row gap wrap center">
         <button class="btn ghost sm" id="bgBtn">Remove background</button>
+        <button class="btn ghost sm" id="tuBtn" hidden>Touch up</button>
         <button class="btn ghost sm" id="cropBtn">Turn or crop</button>
       </div>
       <div id="cropPanel" class="crop" hidden>
@@ -809,6 +904,7 @@ async function renderEditor() {
     document.getElementById('bgBtn').onclick = () => {
       if (d.useCut && d.cut) { d.useCut = false; refreshPreview(); } else runBgRemoval();
     };
+    document.getElementById('tuBtn').onclick = () => touchUp(d);
     document.getElementById('rotL').onclick = () => { d.rotation -= 90; refreshPreview(); };
     document.getElementById('rotR').onclick = () => { d.rotation += 90; refreshPreview(); };
     document.getElementById('cropBtn').onclick = () => { const p = document.getElementById('cropPanel'); p.hidden = !p.hidden; };
@@ -858,6 +954,11 @@ async function renderEditor() {
       if (d.wishId) await removeWish(d.wishId);
       toast(d.isNew ? 'Item saved' : 'Changes saved');
       state.draft = null;
+      // A new traditional top or trousers usually has a partner. Ask once, if one is there without a set.
+      if (d.isNew && !next && TRADITIONAL.has(it.category) && ['top', 'bottom'].includes(it.slot)
+        && state.items.some(i => TRADITIONAL.has(i.category) && i.slot === (it.slot === 'top' ? 'bottom' : 'top') && !i.setId && i.status !== 'retired' && !i.needsTagging)) {
+        setTimeout(() => { if (!document.querySelector('.sheet-wrap')) setSheet(itemById(it.id), refreshScreen, true); }, 400);
+      }
       if (next) pickFiles(false, true).then(f => f[0] ? startDraft(f[0]) : go('#/add'));
       else go(d.isNew ? '#/wardrobe' : `#/item/${it.id}`);
     } catch (e) {
@@ -1107,6 +1208,54 @@ async function renderEditExisting(id) {
   renderEditor();
 }
 
+// ---------- Sets: pieces that are always worn together ----------
+const canBeSet = it => it.category && !it.needsTagging && it.status !== 'retired' && ['top', 'bottom', 'full'].includes(it.slot);
+function setHtml(it) {
+  const mates = matesOf(it, state.items);
+  if (mates.length) return `<div class="card"><div class="title-row"><b>Always worn with</b><button class="link small" id="setBtn">Change</button></div>
+    <div class="minirow nomargin">${mates.map(m => `<a class="mini" href="#/item/${m.id}" aria-label="${esc(itemName(m))}"><div class="ph" data-key="${esc(m.photoKey || '')}"></div></a>`).join('')}</div></div>`;
+  return canBeSet(it) ? '<p class="center"><button class="link small" id="setBtn">Is it part of a matching set?</button></p>' : '';
+}
+// Likely partners first: the other half, then the same colour, then the newest.
+function setChoices(it) {
+  const half = { top: 'bottom', bottom: 'top' }[it.slot], colour = (it.colours || [])[0];
+  const rank = i => (i.setId && i.setId === it.setId ? 8 : 0) + (i.slot === half ? 4 : 0) + (TRADITIONAL.has(i.category) === TRADITIONAL.has(it.category) ? 2 : 0) + (colour && (i.colours || [])[0] === colour ? 1 : 0);
+  return state.items.filter(i => i.id !== it.id && i.category && !i.needsTagging && i.status !== 'retired' && (i.slot !== it.slot || i.slot === 'accessory'))
+    .sort((a, b) => rank(b) - rank(a) || (b.createdAt || '').localeCompare(a.createdAt || ''));
+}
+function setSheet(it, after, isNew) {
+  const list = setChoices(it), chosen = new Set(matesOf(it, state.items).map(m => m.id));
+  if (!list.length) { toast('Add the other piece first, then come back here.', 4000); return; }
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap';
+  el.innerHTML = `<div class="sheet tall set" role="dialog" aria-modal="true"><h3>${isNew ? 'Is it worn with one of these?' : 'What is it always worn with?'}</h3>
+    <p class="small muted">Tap the matching piece. WearWise will then always suggest them together, never mixed with other clothes.</p>
+    <div class="pickgrid">${list.map(i => `<button type="button" class="pick ${chosen.has(i.id) ? 'on' : ''}" aria-pressed="${chosen.has(i.id)}" data-set="${i.id}"><div class="ph" data-key="${esc(i.photoKey || '')}"></div><span class="pname">${esc(itemName(i))}</span><span class="tick">✓</span></button>`).join('')}</div>
+    <div class="row gap"><button class="btn ghost" data-a="no">${isNew ? 'No' : 'Cancel'}</button><button class="btn primary" data-a="yes">Save</button></div></div>`;
+  el.addEventListener('click', async e => {
+    const b = e.target.closest('[data-set]');
+    if (b) {
+      const id = b.dataset.set, on = !chosen.has(id);
+      if (on) chosen.add(id); else chosen.delete(id);
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', on);
+      return;
+    }
+    const a = e.target.dataset.a;
+    if (!a && e.target !== el) return;
+    el.remove();
+    if (a !== 'yes') return;
+    const setId = chosen.size ? it.setId || uid() : '';
+    for (const i of [...state.items]) {
+      const want = i.id === it.id || chosen.has(i.id) ? setId : it.setId && i.setId === it.setId ? '' : i.setId || '';
+      if ((i.setId || '') !== want) { i.setId = want; await saveItem(i); }
+    }
+    toast(chosen.size ? 'Saved. They will always be worn together.' : 'No longer a set');
+    after?.();
+  });
+  document.body.appendChild(el);
+  fillThumbs(el);
+}
+
 // ---------- Item detail ----------
 async function renderItem(id) {
   const it = state.items.find(i => i.id === id) || await db.getItem(id);
@@ -1129,6 +1278,7 @@ async function renderItem(id) {
       ${it.status === 'clean' ? '<button class="btn ghost" id="laundryBtn">Send to laundry</button>'
         : it.status === 'retired' ? '<button class="btn ghost" id="retireBtn">Use it again</button>' : '<button class="btn ghost" id="cleanBtn">Mark as clean</button>'}
     </div>
+    ${setHtml(it)}
     ${fold('itemFacts', 'Details', '', `<dl class="facts">
         <dt>Category</dt><dd>${esc(it.category ? catName(it.category) : '—')}</dd>
         <dt>Formality</dt><dd>${it.formality ? `${it.formality} · ${FORMALITY[it.formality]}` : '—'}</dd>
@@ -1162,6 +1312,7 @@ async function renderItem(id) {
     toast('Item deleted');
     go('#/wardrobe');
   };
+  document.getElementById('setBtn')?.addEventListener('click', () => setSheet(it, () => renderItem(id)));
   document.getElementById('itMenu').onclick = () => menuSheet(itemName(it), '', [
     ...(!it.needsTagging && it.category && it.status !== 'retired' ? [['Choose an outfit with this', () => go(`#/log/around/${it.id}`)]] : []),
     ...(it.status !== 'retired' ? [['Retire: stop using it, keep its history', retire]] : []),
@@ -1663,6 +1814,12 @@ function renderPicker() {
     const id = b.dataset.pick, arr = d.log.itemIds, i = arr.indexOf(id);
     if (i >= 0) arr.splice(i, 1); else arr.push(id);
     b.classList.toggle('on', i < 0);
+    const mates = i < 0 ? matesOf(itemById(id), state.items).filter(m => !arr.includes(m.id)) : [];
+    if (mates.length) {
+      arr.push(...mates.map(m => m.id));
+      mates.forEach(m => grid.querySelector(`[data-pick="${m.id}"]`)?.classList.add('on'));
+      toast(`Added the rest of the set: ${mates.map(itemName).join(', ')}`);
+    }
     renderSelected();
   };
   fillThumbs(grid);
@@ -2027,7 +2184,7 @@ function swapItem(id) {
   const seen = s.seen[place] || (s.seen[place] = new Set());
   seen.add(id);
   const all = alternatives(c, old.slot, suggCtx(c.occasion || s.occasion), id);
-  const newOne = a => a.items.find(x => !c.items.some(y => y.id === x.id)).id;
+  const newOne = a => a.swap;
   let alts = all.filter(a => !seen.has(newOne(a)));
   if (!alts.length) { seen.clear(); seen.add(id); alts = all; }
   if (!alts.length) { toast('No other clean item fits here.'); return; }

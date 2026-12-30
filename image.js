@@ -29,7 +29,8 @@ export function canvasToBlob(canvas, type, quality) {
 }
 
 export async function removeBackground(canvas, onProgress) {
-  return trimTransparent(await cutOut(canvas, onProgress));
+  const full = await cutOut(canvas, onProgress); // same size as the photo, so it can be touched up
+  return { full, cut: trimTransparent(full) };
 }
 
 // Crop away empty transparent space around a cut-out item, leaving a small margin.

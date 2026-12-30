@@ -39,6 +39,16 @@ export function weatherClass(w) {
   return { hot: w.tmax >= 30, cool: w.tmax < 22, mild: w.tmax >= 22 && w.tmax < 30, rain: (w.rain || 0) >= 60 };
 }
 
+// Pieces that are always worn together share a setId. Returns the others in the set.
+const CLOTHES = ['full', 'top', 'bottom'];
+export const matesOf = (item, items) => item.setId ? items.filter(x => x.setId === item.setId && x.id !== item.id && x.slot && x.status !== 'retired') : [];
+// The whole set for an item, or null while one of its main pieces cannot be worn.
+function wholeSet(item, items) {
+  const mates = matesOf(item, items);
+  if (mates.some(m => CLOTHES.includes(m.slot) && (m.status !== 'clean' || m.needsTagging))) return null;
+  return [item, ...mates.filter(m => m.status === 'clean')];
+}
+
 const dayDiff = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
 export const comboKey = ids => [...ids].sort().join('|');
 
@@ -82,12 +92,36 @@ export function suggest(ctx) {
   if (!lockTop && !lockBottom) for (const f of (lockFull ? [lockFull] : pool.full)) bases.push([f]);
   if (!lockFull) {
     const tops = lockTop ? [lockTop] : pool.top, bottoms = lockBottom ? [lockBottom] : pool.bottom;
-    for (const t of tops) for (const b of bottoms) bases.push([t, b]);
+    const matesIn = (i, slot) => matesOf(i, ctx.items).filter(m => m.slot === slot);
+    for (const t of tops) {
+      const own = lockBottom ? [] : matesIn(t, 'bottom');
+      for (const b of own.length ? own : bottoms) {
+        // A piece of a set goes only with its own set, unless the person put the two together.
+        if (!own.length && !(lockTop && lockBottom) && matesIn(b, 'top').length && !matesIn(b, 'top').includes(t)) continue;
+        bases.push([t, b]);
+      }
+    }
+    if (lockBottom && !lockTop) for (const t of matesIn(lockBottom, 'top')) if (!tops.includes(t)) bases.push([t, lockBottom]);
   }
+  const byHand = locked.length > 1; // several pieces chosen by the person are left as they are
+  let halfSet = false;
+  for (let n = bases.length - 1; n >= 0; n--) {
+    if (bases[n].some(i => i.status !== 'clean' && !locked.includes(i))) { bases.splice(n, 1); halfSet = true; continue; }
+    const all = [...bases[n]];
+    for (const i of bases[n]) {
+      const set = wholeSet(i, ctx.items);
+      if (!set) { if (!byHand) { all.length = 0; break; } continue; }
+      if (!byHand) for (const m of set) if (!all.includes(m)) all.push(m);
+    }
+    if (all.length) bases[n] = all; else { bases.splice(n, 1); halfSet = true; }
+  }
+  bases.sort((a, b) => b.some(i => i.setId) - a.some(i => i.setId)); // sets are few, so a large wardrobe never crowds them out
+  const elsewhere = (x, base) => matesOf(x, ctx.items).some(m => CLOTHES.includes(m.slot) && !base.includes(m)) && !lockedSlots.has(x.slot);
   const shoes = pick('footwear');
   let shortage = null;
   if (!bases.length) shortage = pool.full.length || pool.top.length ? (pool.bottom.length ? null : 'no clean bottoms (trousers, jeans…) suit this occasion') : 'no clean tops or full outfits suit this occasion';
-  if (!bases.length && NEEDS_TAG[occasion]) shortage = NEEDS_TAG[occasion];
+  if (!bases.length && halfSet) shortage = 'part of a matching set is not clean';
+  else if (!bases.length && NEEDS_TAG[occasion]) shortage = NEEDS_TAG[occasion];
   if (!shortage && !shoes.length) shortage = 'no clean footwear suits this occasion';
   if (shortage && !bases.length) return { outfits: [], shortage, pool };
 
@@ -95,26 +129,28 @@ export function suggest(ctx) {
   const formalAcc = lo >= 3;
 
   const candidates = [];
-  const exclude = ctx.exclude || new Set();
+  const exclude = new Set(ctx.exclude);
   const disliked = new Set((ctx.feedback || []).filter(f => f.kind === 'dislike').map(f => f.key));
   for (const base of bases.slice(0, 400)) {
-    for (const sh of (shoes.length ? shoes : [null]).slice(0, 25)) {
+    const ownShoes = base.find(i => i.slot === 'footwear'), others = shoes.filter(s => !elsewhere(s, base));
+    for (const sh of (ownShoes ? [ownShoes] : others.length ? others : [null]).slice(0, 25)) {
       const items = [...base];
-      if (sh) items.push(sh);
-      if (wantOuter) { const o = bestBy(pick('outer'), x => partialScore([...items, x], ctx, lo, hi, wc)); if (o) items.push(o); }
+      if (sh && sh !== ownShoes) items.push(sh);
+      if (wantOuter && !base.some(i => i.slot === 'outer')) { const o = bestBy(pick('outer').filter(x => !elsewhere(x, base)), x => partialScore([...items, x], ctx, lo, hi, wc)); if (o) items.push(o); }
       // accessories: locked ones always; belt with trousers for formal; tie with a shirt at formality 4+
-      const accLocked = locked.filter(i => i.slot === 'accessory');
-      items.push(...accLocked);
+      const accLocked = [...new Set([...base, ...locked])].filter(i => i.slot === 'accessory');
+      items.push(...accLocked.filter(i => !items.includes(i)));
       if (formalAcc && base.some(i => i.slot === 'bottom') && !accLocked.some(a => a.category === 'Belt')) {
-        const belt = bestBy(pool.accessory.filter(a => a.category === 'Belt'), x => beltShoeMatch(x, sh));
+        const belt = bestBy(pool.accessory.filter(a => a.category === 'Belt' && !elsewhere(a, base)), x => beltShoeMatch(x, sh));
         if (belt) items.push(belt);
       }
       if (lo >= 4 && base.some(i => i.category === 'Shirt') && !accLocked.some(a => a.category === 'Tie')) {
-        const tie = bestBy(pool.accessory.filter(a => a.category === 'Tie'), x => partialScore([...items, x], ctx, lo, hi, wc));
+        const tie = bestBy(pool.accessory.filter(a => a.category === 'Tie' && !elsewhere(a, base)), x => partialScore([...items, x], ctx, lo, hi, wc));
         if (tie) items.push(tie);
       }
       const key = comboKey(items.map(i => i.id));
       if (disliked.has(key) || exclude.has(key)) continue;
+      exclude.add(key); // the same set can be reached from either piece
       const scored = scoreOutfit(items, ctx, lo, hi, wc);
       candidates.push({ items: sortItems(items), key, ...scored });
     }
@@ -160,10 +196,12 @@ export function scoreOutfit(items, ctx, lo, hi, wc) {
   if (formality >= 25) reasons.push('Formality matches');
 
   // Colour harmony (25)
-  const mains = items.map(mainColour).filter(Boolean);
+  // A matching set counts as one piece: it was made to go together.
+  const pieces = items.filter((i, n) => !i.setId || items.findIndex(x => x.setId === i.setId) === n);
+  const mains = pieces.map(mainColour).filter(Boolean);
   const nonNeutral = new Set(mains.filter(c => !NEUTRALS.has(c)));
   let colour = nonNeutral.size <= 1 ? 25 : nonNeutral.size === 2 ? 18 : nonNeutral.size === 3 ? 6 : 0;
-  const patterns = new Set(items.filter(i => i.slot !== 'accessory' && i.pattern && i.pattern !== 'Plain').map(i => i.pattern));
+  const patterns = new Set(pieces.filter(i => i.slot !== 'accessory' && i.pattern && i.pattern !== 'Plain').map(i => i.pattern));
   if (patterns.size > 1) colour -= 10;
   const shoe = items.find(i => i.slot === 'footwear'), belt = items.find(i => i.category === 'Belt');
   if (lo >= 4 && shoe && belt && !beltShoeMatch(belt, shoe)) colour -= 8;
@@ -215,11 +253,24 @@ export function alternatives(outfit, slot, ctx, id) {
   const [lo, hi] = rangeFor(ctx.occasion);
   const wc = weatherClass(ctx.weather);
   const current = id ? outfit.items.find(i => i.id === id) : outfit.items.find(i => i.slot === slot);
-  const rest = outfit.items.filter(i => i !== current);
+  // Swapping the main piece of a set takes the rest of the set with it.
+  const going = current && CLOTHES.includes(current.slot) ? [current, ...matesOf(current, ctx.items)] : [current];
+  const rest = outfit.items.filter(i => !going.some(g => g?.id === i.id));
   const res = suggest({ ...ctx, locked: [] });
   const options = (res.pool[slot] || []).filter(i => !outfit.items.some(x => x.id === i.id) && !(slot === 'accessory' && current && i.category !== current.category));
+  const score = items => scoreOutfit(items, ctx, lo, hi, wc).score;
   return options.map(o => {
-    const items = sortItems([...rest, o]);
-    return { items, key: comboKey(items.map(i => i.id)), ...scoreOutfit(items, ctx, lo, hi, wc) };
-  }).sort((a, b) => b.score - a.score);
+    const set = wholeSet(o, ctx.items);
+    if (!set || (!CLOTHES.includes(slot) && set.some(m => CLOTHES.includes(m.slot) && !rest.includes(m)))) return null;
+    const add = CLOTHES.includes(slot) ? set : [o];
+    let items = [...rest.filter(i => !add.some(a => a.slot === i.slot && a.slot !== 'accessory') && !add.includes(i)), ...add];
+    for (const s of ['top', 'bottom']) {
+      if (items.some(i => i.slot === 'full' || i.slot === s)) continue;
+      const other = bestBy((res.pool[s] || []).filter(x => !matesOf(x, ctx.items).some(m => CLOTHES.includes(m.slot))), x => score([...items, x]));
+      if (!other) return null;
+      items.push(other);
+    }
+    items = sortItems(items);
+    return { swap: o.id, items, key: comboKey(items.map(i => i.id)), ...scoreOutfit(items, ctx, lo, hi, wc) };
+  }).filter(Boolean).sort((a, b) => b.score - a.score);
 }

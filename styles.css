@@ -373,3 +373,15 @@ ul.plain li { margin: .25rem 0; }
 
 .chiphead{flex-basis:100%;color:var(--muted);margin-top:4px}
 #wxLine .link{padding:0;font-size:inherit}
+
+/* Touch up */
+.touch{position:fixed;inset:0;z-index:45;background:var(--bg,#f6f3ee);display:flex;flex-direction:column;gap:8px;padding:12px 16px calc(12px + var(--safe-b,0px))}
+.touch>*{flex:0 0 auto;margin:0;width:100%;max-width:620px;align-self:center}
+.touch .tustage{flex:1 1 0;min-height:0;overflow:hidden;display:grid;place-items:center;background:#fff;border:1px solid var(--line);border-radius:12px;touch-action:none;user-select:none;-webkit-user-select:none}
+.touch canvas{display:block;transform-origin:center;max-width:none}
+.touch input[type=range]{width:100%}
+.noscroll{overflow:hidden}
+/* Set sheet: the buttons stay in view however long the list is */
+.sheet.set{display:flex;flex-direction:column;overflow:hidden}
+.sheet.set>*{flex:none}
+.sheet.set .pickgrid{flex:0 1 auto;grid-template-columns:repeat(3,minmax(0,1fr));min-height:0;overflow:auto}
