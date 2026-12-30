@@ -1,4 +1,5 @@
 // WearWise outfit suggestion engine (rule-based, runs on the phone, no paid AI).
+import { TRADITIONAL } from './clothes.js';
 
 // Outfit options anyone can switch on or off. `start` marks the ones that are on for a new user.
 export const OPTION_LIST = [
@@ -12,7 +13,6 @@ export const OPTION_LIST = [
 export const SAME_AS = { 'Home': 'At home', 'Church': 'Worship', 'Wedding / owambe': 'Wedding or party', 'Meeting': 'Interview or meeting', 'Casual outing': 'Going out' };
 export const sameOccasion = (a, b) => (SAME_AS[a] || a) === (SAME_AS[b] || b);
 
-const TRADITIONAL = new Set(['Native top', 'Native trousers', 'Native set', 'Kaftan', 'Agbada', 'Senator set']);
 // These need particular clothes, so WearWise does not guess from formality alone.
 const NEEDS_TAG = {
   'Traditional or cultural': 'tag the clothes you wear for it with “Traditional or cultural” first',
@@ -62,7 +62,7 @@ export function suggest(ctx) {
       if (occasion !== 'Traditional or cultural') return false;
       if (i.slot !== 'bottom' && !TRADITIONAL.has(i.category)) return false;
     }
-    if (f < lo - (i.slot === 'footwear' || i.slot === 'accessory' ? 1 : 0) || f > hi + (i.slot === 'accessory' ? 1 : 0)) return false;
+    if (f < lo - (i.slot === 'footwear' || i.slot === 'accessory' || i.category === 'Coat' || i.category === 'Raincoat' ? 1 : 0) || f > hi + (i.slot === 'accessory' ? 1 : 0)) return false;
     // An item that lists its occasions is only used for those occasions (shoes and accessories are more flexible).
     if ((i.occasions || []).length && !tagged(i) && !['footwear', 'accessory'].includes(i.slot)) return false;
     if (wc?.hot && (i.fabric === 'Wool' || (i.slot === 'outer' && !['Suit jacket', 'Blazer'].includes(i.category)))) return false;

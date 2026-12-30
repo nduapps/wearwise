@@ -370,3 +370,6 @@ ul.plain li { margin: .25rem 0; }
 .opening .tall { height: 300px; }
 @keyframes pulse { to { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) { .opening i { animation: none; } }
+
+.chiphead{flex-basis:100%;color:var(--muted);margin-top:4px}
+#wxLine .link{padding:0;font-size:inherit}

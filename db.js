@@ -52,6 +52,14 @@ export const db = {
   putPhoto: rec => tx('photos', 'readwrite', s => s.put(rec)),
   deletePhoto: key => tx('photos', 'readwrite', s => s.delete(key)),
   getMeta: key => tx('meta', 'readonly', s => s.get(key)).then(r => (r ? r.value : undefined)),
+  // Used when restoring a backup: all the records go in together, or none do.
+  putLists: (lists, wishlist) => openDb().then(d => new Promise((resolve, reject) => {
+    const t = d.transaction([...Object.keys(lists), 'meta'], 'readwrite');
+    for (const [name, list] of Object.entries(lists)) list.forEach(r => t.objectStore(name).put(r));
+    if (wishlist) t.objectStore('meta').put({ key: 'wishlist', value: wishlist });
+    t.oncomplete = () => resolve();
+    t.onerror = t.onabort = () => reject(t.error);
+  })),
   // Used by "Delete my account and data": empties every store on this phone.
   clearAll: () => openDb().then(d => new Promise((resolve, reject) => {
     const names = [...d.objectStoreNames];

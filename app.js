@@ -8,25 +8,18 @@ import {
 import { suggest, pickDistinct, mainOf, alternatives, comboKey, OPTION_LIST, SAME_AS, sameOccasion } from './suggest.js';
 import { buyCheck, seenBefore } from './buy.js';
 import { PREMIUM } from './plan.js';
+import { SLOT_OF, USUAL_FORMALITY, USUAL_WEATHER, clothesFor, clothesLabel, fabricsFor } from './clothes.js';
+import { guessCountry, defaultsFor, isCountry, isCurrency, weekStart, countryName, countryList, currencyList, formatMoney, symbolOf } from './region.js';
+import { makeBackup, openBackup, restoreBackup } from './backup.js';
 
-export const APP_VERSION = '4.4.1';
+export const APP_VERSION = '4.5.0';
 
 // ---------- Reference lists ----------
-const CATEGORIES = [
-  ['Shirt', 'top'], ['T-shirt', 'top'], ['Polo', 'top'], ['Native top', 'top'], ['Blouse', 'top'],
-  ['Trousers', 'bottom'], ['Jeans', 'bottom'], ['Shorts', 'bottom'], ['Native trousers', 'bottom'], ['Skirt', 'bottom'],
-  ['Kaftan', 'full'], ['Agbada', 'full'], ['Senator set', 'full'], ['Dress', 'full'], ['Native set', 'full'],
-  ['Suit jacket', 'outer'], ['Blazer', 'outer'], ['Jacket', 'outer'], ['Sweater', 'outer'],
-  ['Shoes', 'footwear'], ['Sandals', 'footwear'], ['Trainers', 'footwear'], ['Slippers', 'footwear'],
-  ['Belt', 'accessory'], ['Tie', 'accessory'], ['Cap', 'accessory'], ['Watch', 'accessory'], ['Bag', 'accessory'], ['Other', 'accessory']
-];
-const SLOT_OF = Object.fromEntries(CATEGORIES);
 const SLOTS = [['top', 'Tops'], ['bottom', 'Bottoms'], ['full', 'Full outfits'], ['outer', 'Outer layers'], ['footwear', 'Footwear'], ['accessory', 'Accessories']];
 const FORMALITY = { 1: 'Very casual', 2: 'Casual', 3: 'Smart casual', 4: 'Business', 5: 'Formal / ceremonial' };
 // The fixed list up to version 4.1.0. People who used it keep these options.
 const OLD_OCCASIONS = ['Work', 'Clinic', 'Lecture', 'Church', 'Wedding / owambe', 'Conference', 'Meeting', 'Casual outing', 'Travel', 'Home', 'Exercise'];
 const PATTERNS = ['Plain', 'Stripes', 'Checks', 'Print', 'Embroidered'];
-const FABRICS = ['Cotton', 'Linen', 'Wool', 'Polyester', 'Lace', 'Ankara', 'Leather', 'Suede', 'Denim', 'Other'];
 const WEATHER = ['Hot', 'Mild', 'Cool', 'Rain-safe'];
 const STATUS = { clean: 'Clean', laundry: 'In laundry', tailor: 'At tailor', retired: 'Retired' };
 
@@ -58,11 +51,40 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const cap = s => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 const fmtDate = d => d ? (/^\d{4}-\d\d-\d\d$/.test(d) ? parseDay(d) : new Date(d)).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
-const naira = n => '₦' + Number(n).toLocaleString('en-GB', { maximumFractionDigits: 0 });
 const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
 const pref = (k, d) => { try { const v = localStorage.getItem('ww_' + k); return v === null ? d : JSON.parse(v); } catch { return d; } };
 const setPref = (k, v) => { try { localStorage.setItem('ww_' + k, JSON.stringify(v)); } catch {} };
+
+// ---------- Country, currency and temperature ----------
+// Saved as { id, country, currency, unit, updatedAt }. `guess` marks one worked out from the phone, `moved` one carried over from before 4.5.0.
+const OLD_REGION = { id: 'region', country: 'NG', currency: 'NGN', unit: 'C', updatedAt: '' };
+const region = () => pref('region', null) || OLD_REGION;
+const money = n => formatMoney(n, region().currency);
+const catName = c => clothesLabel(c, region().country);
+const temp = w => region().unit === 'F' ? `${w.tmaxF ?? Math.round(w.tmax * 9 / 5 + 32)}°F` : `${w.tmax}°C`;
+const validRegion = r => !!r && isCountry(r.country) && isCurrency(r.currency) && ['C', 'F'].includes(r.unit);
+function saveRegion(change) {
+  const { country, currency, unit } = { ...region(), ...change };
+  const rec = { id: 'region', country, currency, unit, updatedAt: new Date().toISOString() };
+  setPref('region', rec);
+  cloud.pushDoc('settings', rec);
+}
+// First opening of 4.5.0. Anyone who already used WearWise keeps Naira, Celsius and their town.
+function checkRegion() {
+  if (validRegion(pref('region', null))) return;
+  let used = hasRecords();
+  try { used = used || Object.keys(localStorage).some(k => k.startsWith('ww_') && !['ww_bgReady', 'ww_region'].includes(k)); } catch {}
+  if (used) {
+    setPref('region', { ...OLD_REGION, moved: true });
+    if (!pref('weatherLoc', null)) setPref('weatherLoc', OLD_TOWN);
+  } else setPref('region', { id: 'region', ...defaultsFor(guessCountry() || 'GB'), updatedAt: '', guess: true });
+}
+async function syncRegion(settings) {
+  const remote = settings.find(r => r.id === 'region' && validRegion(r)), local = pref('region', null);
+  if (remote && (!local || local.guess || remote.updatedAt > local.updatedAt)) setPref('region', remote);
+  else if (local && !local.guess && (!remote || local.updatedAt > remote.updatedAt)) cloud.pushDoc('settings', local);
+}
 
 function toast(msg, ms = 2600) {
   const t = document.getElementById('toast');
@@ -161,13 +183,15 @@ function moveOldOptions() {
 function checkOldOptions() {
   if (pref('options', null) || pref('newUser', false)) return;
   let used = hasRecords();
-  try { used = used || Object.keys(localStorage).some(k => k.startsWith('ww_') && k !== 'ww_bgReady'); } catch {}
+  try { used = used || Object.keys(localStorage).some(k => k.startsWith('ww_') && !['ww_bgReady', 'ww_region'].includes(k)); } catch {}
   if (used) moveOldOptions(); else setPref('newUser', true);
 }
 
 // Newest choice wins between phones. Two phones that both came from an old version keep each other's own options.
 async function syncOptions() {
-  const remote = (await cloud.pullCol('settings')).find(r => r.id === 'options' && Array.isArray(r.on) && r.on.length);
+  const settings = await cloud.pullCol('settings');
+  await syncRegion(settings);
+  const remote = settings.find(r => r.id === 'options' && Array.isArray(r.on) && r.on.length);
   const local = pref('options', null);
   if (remote && local?.moved && remote.moved) {
     const add = (a, b) => [...new Set([...(a || []), ...(b || [])])];
@@ -279,7 +303,7 @@ function itemName(item) {
   if (item.name) return item.name;
   if (!item.category) return 'Untagged item';
   const c = item.colours?.[0];
-  return c ? `${cap(c)} ${item.category.toLowerCase()}` : item.category;
+  return c ? `${cap(c)} ${catName(item.category).toLowerCase()}` : catName(item.category);
 }
 
 // ---------- Router ----------
@@ -395,7 +419,7 @@ function filteredItems() {
   if (f.formality) list = list.filter(i => String(i.formality) === f.formality);
   if (f.q) {
     const q = f.q.toLowerCase();
-    list = list.filter(i => [itemName(i), i.category, i.brand, ...(i.colours || []), ...(i.occasions || []), i.fabric, i.pattern]
+    list = list.filter(i => [itemName(i), i.category, i.category && catName(i.category), i.brand, ...(i.colours || []), ...(i.occasions || []), i.fabric, i.pattern]
       .filter(Boolean).join(' ').toLowerCase().includes(q));
   }
   const by = {
@@ -621,12 +645,12 @@ function chipGroupHtml(key, options, multi) {
   }).join('');
 }
 const GROUPS = {
-  category: () => [CATEGORIES.map(([c]) => [c, c]), false],
+  category: () => [clothesFor(region().country, [...state.items.map(i => i.category), state.draft?.item.category], state.worldCats).map(c => [c, catName(c)]), false],
   formality: () => [Object.entries(FORMALITY).map(([k, v]) => [k, `${k} ${v}`]), false],
   occasions: () => [optionsWith(state.draft?.item.occasions).map(o => [o, o]), true],
   colours: () => [COLOURS.map(([n]) => [n, cap(n), COLOUR_HEX[n]]), true],
   pattern: () => [PATTERNS.map(p => [p, p]), false],
-  fabric: () => [FABRICS.map(p => [p, p]), false],
+  fabric: () => [fabricsFor(region().country, state.draft?.item.fabric).map(p => [p, p]), false],
   weather: () => [WEATHER.map(p => [p, p]), true],
   status: () => [Object.entries(STATUS).map(([k, v]) => [k, v]), false]
 };
@@ -634,7 +658,9 @@ function renderChipGroup(key) {
   const el = document.querySelector(`.chips[data-for="${key}"]`);
   if (!el) return;
   const [opts, multi] = GROUPS[key]();
-  el.innerHTML = chipGroupHtml(key, opts, multi);
+  el.innerHTML = key !== 'category' ? chipGroupHtml(key, opts, multi)
+    : SLOTS.map(([slot, label]) => `<small class="chiphead">${label}</small>${chipGroupHtml(key, opts.filter(([c]) => SLOT_OF[c] === slot), multi)}`).join('')
+      + (state.worldCats ? '' : '<button type="button" class="link small" data-world>Show traditional clothes from every country</button>');
   renderQuickTags();
 }
 
@@ -649,7 +675,7 @@ function renderQuickTags() {
   const list = [...new Set([...mine, ...USUAL_CATS])].slice(0, 5);
   if (it.category && !list.includes(it.category)) list.unshift(it.category);
   quick.hidden = !!state.allCats;
-  quick.innerHTML = list.map(c => `<button type="button" class="chip ${it.category === c ? 'on' : ''}" data-group="category" data-v="${esc(c)}">${esc(c)}</button>`).join('') + '<button type="button" class="chip edit" data-more>More…</button>';
+  quick.innerHTML = list.map(c => `<button type="button" class="chip ${it.category === c ? 'on' : ''}" data-group="category" data-v="${esc(c)}">${esc(catName(c))}</button>`).join('') + '<button type="button" class="chip edit" data-more>More…</button>';
   document.querySelector('.chips[data-for="category"]').hidden = !state.allCats;
   const chip = (key, text, sw) => `<button type="button" class="chip" data-goto="${key}">${sw ? `<i class="sw" style="background:${sw}"></i>` : ''}${esc(text)}</button>`;
   auto.innerHTML = chip('colours', (it.colours || []).map(cap).join(', ') || 'Add a colour', COLOUR_HEX[(it.colours || [])[0]])
@@ -663,6 +689,9 @@ function bindTagForm(d) {
   const it = d.item;
   document.getElementById('catQuick').addEventListener('click', e => {
     if (e.target.closest('[data-more]')) { state.allCats = !state.allCats; renderQuickTags(); }
+  });
+  document.querySelector('.chips[data-for="category"]').addEventListener('click', e => {
+    if (e.target.closest('[data-world]')) { state.worldCats = true; renderChipGroup('category'); }
   });
   document.getElementById('autoTags').onclick = e => {
     const b = e.target.closest('[data-goto]'); if (!b) return;
@@ -739,7 +768,7 @@ async function renderEditor() {
         <label class="field">Name <span class="muted small">(filled in if blank)</span><input name="name" value="${esc(it.name)}" placeholder="e.g. Navy wool jacket"></label>
         <label class="field">Brand<input name="brand" value="${esc(it.brand)}"></label>
         <label class="field">Date bought<input name="purchaseDate" type="date" value="${esc(it.purchaseDate)}"></label>
-        <label class="field">Cost (₦)<input name="cost" type="number" inputmode="numeric" min="0" step="1" value="${it.cost ?? ''}"></label>
+        <label class="field">Cost (${esc(symbolOf(region().currency))})<input name="cost" type="number" inputmode="decimal" min="0" step="any" value="${it.cost ?? ''}"></label>
       </details>
 
       <div class="savebar">
@@ -896,7 +925,7 @@ async function renderWishRows() {
   if (!box) return;
   const draw = rows => {
     box.innerHTML = rows.map(({ w, r }, i) => `<a class="wishrow" href="#/wish/${w.id}"><div class="ph" data-key="${esc(w.photoKey || '')}"></div>
-      <span><b>${esc(itemName(w))}</b><small class="muted">${r ? (r.count ? `Makes ${r.count} outfit${r.count === 1 ? '' : 's'}` : 'No outfits yet') : 'Checking…'}${w.cost ? ' · ' + naira(w.cost) : ''}</small></span>
+      <span><b>${esc(itemName(w))}</b><small class="muted">${r ? (r.count ? `Makes ${r.count} outfit${r.count === 1 ? '' : 's'}` : 'No outfits yet') : 'Checking…'}${w.cost ? ' · ' + money(w.cost) : ''}</small></span>
       ${r && i === 0 && rows.length > 1 && r.count && !limited() ? '<span class="tag">Best next buy</span>' : '<span class="muted">›</span>'}</a>`).join('');
     fillThumbs(box);
   };
@@ -942,7 +971,7 @@ async function renderCheck() {
         <div class="field"><span>Wear it only for <span class="muted small">(leave empty for anything that suits)</span></span><div class="chips" data-for="occasions"></div>
           <button type="button" class="link small" id="addOcc">+ Add your own</button></div>
         <label class="field">Name <span class="muted small">(filled in if blank)</span><input name="name" value="${esc(it.name)}" placeholder="e.g. Navy wool jacket"></label>
-        <label class="field">Price (₦)<input name="cost" type="number" inputmode="numeric" min="0" step="1" value="${it.cost ?? ''}"></label>
+        <label class="field">Price (${esc(symbolOf(region().currency))})<input name="cost" type="number" inputmode="decimal" min="0" step="any" value="${it.cost ?? ''}"></label>
       </details>
       <div class="savebar" id="ckBar" hidden>
         <button type="submit" class="btn primary block" id="ckWish">${d.wishId ? 'Save changes' : 'Add to wishlist'}</button>
@@ -1016,7 +1045,7 @@ function renderBuyResult() {
 
 // ---------- They have seen this ----------
 const pastPlaces = () => [...new Map([...state.logs, ...state.plans].filter(l => l.place).map(l => [l.place.trim().toLowerCase(), l.place.trim()])).values()].slice(0, 30);
-const placeInput = (value, extra = '') => `<input name="place" value="${esc(value || '')}" list="placeList" placeholder="e.g. Office, Ada’s wedding" ${extra}><datalist id="placeList">${pastPlaces().map(p => `<option value="${esc(p)}"></option>`).join('')}</datalist>`;
+const placeInput = (value, extra = '') => `<input name="place" value="${esc(value || '')}" list="placeList" placeholder="e.g. Office, a friend’s wedding" ${extra}><datalist id="placeList">${pastPlaces().map(p => `<option value="${esc(p)}"></option>`).join('')}</datalist>`;
 function seenHtml(q) {
   const s = seenBefore({ date: todayStr(), ...q }, state.logs, sameOccasion);
   return s ? `<p class="seen"><b>They have seen this.</b> You wore it ${esc(s.where)} on ${esc(dayLabel(s.date))}.</p>` : '';
@@ -1054,13 +1083,8 @@ function placeSheet(log) {
 
 // Sensible starting tags when a category is chosen (only fills empty fields).
 function suggestDefaults(it, d) {
-  const formalByCat = { Agbada: 5, 'Suit jacket': 5, Tie: 4, Blazer: 4, Shoes: 4, Shirt: 3, 'Senator set': 4, Kaftan: 4, 'Native set': 4, 'Native top': 4, 'Native trousers': 4, Trousers: 3, Belt: 3, Watch: 3, Dress: 3, Skirt: 3, Blouse: 3, Polo: 2, Jeans: 2, 'T-shirt': 2, Trainers: 2, Sandals: 2, Sweater: 2, Jacket: 2, Cap: 1, Shorts: 1, Slippers: 1 };
-  if (!d.formalityTouched && formalByCat[it.category]) it.formality = formalByCat[it.category];
-  if (!(it.weather || []).length) {
-    if (['Suit jacket', 'Blazer', 'Jacket', 'Sweater'].includes(it.category)) it.weather = ['Mild', 'Cool'];
-    else if (['Shorts', 'T-shirt', 'Sandals', 'Slippers'].includes(it.category)) it.weather = ['Hot'];
-    else it.weather = ['Hot', 'Mild'];
-  }
+  if (!d.formalityTouched && USUAL_FORMALITY[it.category]) it.formality = USUAL_FORMALITY[it.category];
+  if (!(it.weather || []).length) it.weather = [...(USUAL_WEATHER[it.category] || ['Hot', 'Mild'])];
 }
 
 // ---------- Edit existing ----------
@@ -1083,7 +1107,7 @@ async function renderItem(id) {
   if (!it || it.deleted) { go('#/wardrobe'); return; }
   const url = await photoUrl(it.photoKey);
   const tags = (arr) => (arr || []).map(t => `<span class="tag">${esc(t)}</span>`).join('') || '<span class="muted">—</span>';
-  const cpw = it.cost && it.timesWorn ? naira(Math.round(it.cost / it.timesWorn)) : '—';
+  const cpw = it.cost && it.timesWorn ? money(it.cost / it.timesWorn) : '—';
   $view.innerHTML = `
     <div class="title-row"><a class="back" href="#/wardrobe">‹ Wardrobe</a><button class="ico-btn" id="itMenu" aria-label="More choices">⋯</button></div>
     <div class="detail-photo ${it.hasCutout ? 'checker' : ''}">${url ? `<img src="${url}" alt="">` : '<div class="noimg big-ph"></div>'}</div>
@@ -1100,7 +1124,7 @@ async function renderItem(id) {
         : it.status === 'retired' ? '<button class="btn ghost" id="retireBtn">Use it again</button>' : '<button class="btn ghost" id="cleanBtn">Mark as clean</button>'}
     </div>
     ${fold('itemFacts', 'Details', '', `<dl class="facts">
-        <dt>Category</dt><dd>${esc(it.category || '—')}</dd>
+        <dt>Category</dt><dd>${esc(it.category ? catName(it.category) : '—')}</dd>
         <dt>Formality</dt><dd>${it.formality ? `${it.formality} · ${FORMALITY[it.formality]}` : '—'}</dd>
         <dt>Status</dt><dd>${esc(STATUS[it.status] || '—')}${it.status === 'retired' && it.retiredReason ? ` · ${esc(it.retiredReason)}` : ''}</dd>
         <dt>Colours</dt><dd>${(it.colours || []).map(c => `<span class="tag"><i class="sw" style="background:${COLOUR_HEX[c] || '#ccc'}"></i>${esc(cap(c))}</span>`).join('') || '—'}</dd>
@@ -1110,7 +1134,7 @@ async function renderItem(id) {
         <dt>Weather</dt><dd>${tags(it.weather)}</dd>
         ${it.brand ? `<dt>Brand</dt><dd>${esc(it.brand)}</dd>` : ''}
         ${it.purchaseDate ? `<dt>Bought</dt><dd>${fmtDate(it.purchaseDate)}</dd>` : ''}
-        ${it.cost != null ? `<dt>Cost</dt><dd>${naira(it.cost)}</dd>` : ''}
+        ${it.cost != null ? `<dt>Cost</dt><dd>${money(it.cost)}</dd>` : ''}
         <dt>Added</dt><dd>${fmtDate(it.createdAt)}</dd>
       </dl>`)}
     ${wearHistoryHtml(it)}`;
@@ -1161,12 +1185,13 @@ async function renderSettings() {
     <a class="card fold linkrow" href="#/options"><span><b>What I dress for</b><small class="muted">${esc(optionsOn().join(', '))}</small></span></a>
     ${fold('sAcc', 'Account and sync', !cloud.configured ? 'This phone only' : u ? u.email : connecting ? 'Connecting…' : 'Not signed in', `${!cloud.configured ? '<p class="muted small">Cloud sync is not set up. Everything is saved on this phone only.</p>'
         : u ? `<p>Signed in as <b>${esc(u.name || u.email)}</b><br><span class="muted small">${esc(u.email)}</span></p>
-               <p class="muted small">Item details and outfit options sync to your account. Photos stay on this phone.</p>
+               <p class="muted small">Item details and outfit options sync to your account. Photos stay on this phone, so make a backup too.</p>
                <div class="row gap wrap"><button class="btn ghost sm" id="syncBtn">Sync now</button><button class="btn ghost sm" id="outBtn">Sign out</button></div>`
         : connecting ? '<p class="muted small">Connecting to your account…</p>'
         : `<p class="muted small">Sign in with Google to keep your item details safe if you change phones.</p>
            <button class="btn primary sm" id="inBtn">Sign in with Google</button>`}`)}
-    ${fold('sWx', 'Weather and suggestions', pref('weatherLoc', DEFAULT_LOC).name, suggestSettingsHtml())}
+    ${fold('sBak', 'Backup and restore', pref('lastBackup', '') ? `Last backup ${fmtDate(pref('lastBackup', ''))}` : 'No backup yet', backupHtml())}
+    ${fold('sWx', 'Country, weather and suggestions', [countryName(region().country), symbolOf(region().currency), pref('weatherLoc', null)?.name || 'no town yet'].join(' · '), suggestSettingsHtml())}
     ${fold('sRem', 'Reminder and laundry', pref('reminderOn', true) ? `Reminder at ${pref('reminderTime', '21:00')}` : 'Reminder off', reminderSettingsHtml())}
     ${fold('sPho', 'Photos', pref('autoBg', true) ? 'Backgrounds removed automatically' : 'Backgrounds kept', `<label class="toggle"><input type="checkbox" id="autoBg" ${pref('autoBg', true) ? 'checked' : ''}> Remove backgrounds automatically</label>
       <p class="muted small">${pref('bgReady', false) ? 'Background tool is downloaded and works offline.' : 'The background tool downloads once (about 40 MB) the first time you use it.'}</p>
@@ -1192,6 +1217,7 @@ async function renderSettings() {
   document.getElementById('autoBg').onchange = e => setPref('autoBg', e.target.checked);
   bindReminderSettings();
   bindSuggestSettings();
+  bindBackup();
   document.getElementById('inBtn')?.addEventListener('click', async () => {
     try { await cloud.signIn(); } catch (e) { toast(e.message, 4000); }
   });
@@ -1268,7 +1294,8 @@ async function syncNow(manual) {
   if (!cloud.user || cloud.deleting) return;
   try {
     if (manual) toast('Syncing…');
-    const before = JSON.stringify(pref('options', null));
+    const mine = () => JSON.stringify([pref('options', null), pref('region', null)]);
+    const before = mine();
     await syncOptions();
     let news = 0;
     news += await mergeCol('items', await db.allItems(), r => db.putItem(r));
@@ -1278,7 +1305,7 @@ async function syncNow(manual) {
     news += await mergeCol('plans', await db.all('plans'), r => db.put('plans', r));
     news += await mergeCol('wishlist', (await db.getMeta('wishlist')) || [], putWishLocal);
     news += await mergeCol('trips', await db.all('trips'), r => db.put('trips', r));
-    if (news || before !== JSON.stringify(pref('options', null))) {
+    if (news || before !== mine()) {
       await loadP4();
       await loadP3();
       await loadItems();
@@ -1615,7 +1642,7 @@ function renderPicker() {
   if (d.slot !== 'all') list = list.filter(i => i.slot === d.slot);
   if (d.q) {
     const q = d.q.toLowerCase();
-    list = list.filter(i => [itemName(i), i.category, ...(i.colours || []), ...(i.occasions || [])].filter(Boolean).join(' ').toLowerCase().includes(q));
+    list = list.filter(i => [itemName(i), i.category, i.category && catName(i.category), ...(i.colours || []), ...(i.occasions || [])].filter(Boolean).join(' ').toLowerCase().includes(q));
   }
   list.sort((a, b) => (b.lastWorn || '').localeCompare(a.lastWorn || '') || itemName(a).localeCompare(itemName(b)));
   if (!state.items.length) { grid.innerHTML = '<p class="muted small">Add items to your wardrobe first.</p>'; return; }
@@ -1693,9 +1720,9 @@ async function renderCalendar() {
   const m = state.calMonth, y = m.getFullYear(), mo = m.getMonth();
   const prefix = `${y}-${pad2(mo + 1)}`;
   const monthLogs = state.logs.filter(l => l.date.startsWith(prefix));
-  const byDay = {};
+  const byDay = {}, from = weekStart(region().country);
   for (const l of monthLogs.slice().reverse()) (byDay[l.date] ||= []).push(l);
-  const first = (new Date(y, mo, 1).getDay() + 6) % 7;      // Monday first
+  const first = (new Date(y, mo, 1).getDay() - from + 7) % 7;
   const days = new Date(y, mo + 1, 0).getDate();
   const today = todayStr();
   let cells = '';
@@ -1724,7 +1751,7 @@ async function renderCalendar() {
       <button class="btn ghost sm" id="calNext" aria-label="Next month">›</button>
     </div>
     <div class="calgrid">
-      ${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(w => `<div class="wd">${w}</div>`).join('')}
+      ${Array.from({ length: 7 }, (_, i) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][(i + from) % 7]).map(w => `<div class="wd">${w}</div>`).join('')}
       ${cells}
     </div>
     <p class="small muted center">Tap a day to see it, or to add or plan an outfit.</p>
@@ -1787,7 +1814,7 @@ function googleCalendarLink(time) {
   const f = x => `${x.getFullYear()}${pad2(x.getMonth() + 1)}${pad2(x.getDate())}T${pad2(x.getHours())}${pad2(x.getMinutes())}00`;
   const p = new URLSearchParams({
     action: 'TEMPLATE', text: 'Save today’s outfit in WearWise', dates: `${f(d)}/${f(e)}`,
-    ctz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Lagos',
+    ctz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     details: `Open WearWise: ${appUrl()}#/log/new`, recur: 'RRULE:FREQ=DAILY'
   });
   return 'https://calendar.google.com/calendar/render?' + p.toString();
@@ -1837,7 +1864,7 @@ function bindReminderSettings() {
 // =====================================================================
 // Phase 3: weather, outfit suggestions, swap, like/dislike, outfit builder
 // =====================================================================
-const DEFAULT_LOC = { lat: 9.0765, lon: 7.3986, name: 'Abuja' };
+const OLD_TOWN = { lat: 9.0765, lon: 7.3986, name: 'Abuja' }; // where everyone started before 4.5.0
 // Option shown first on each kind of day: the first of these that is switched on, otherwise the top of the person's list.
 const FIRST_CHOICE = {
   week: ['Work', 'Uniform or scrubs', 'School or campus', 'Everyday'],
@@ -1862,7 +1889,8 @@ function weatherFor(date) {
   return c?.days?.find(d => d.date === date) || null;
 }
 async function refreshWeather(force) {
-  const loc = pref('weatherLoc', DEFAULT_LOC);
+  const loc = pref('weatherLoc', null);
+  if (!loc) return false;
   const c = pref('weatherCache', null);
   const same = c && c.lat === loc.lat && c.lon === loc.lon;
   if (same && !force && Date.now() - c.fetched < 3 * 3600e3) return false;
@@ -1874,7 +1902,7 @@ async function refreshWeather(force) {
     if (!r.ok) return false;
     const j = await r.json();
     const d = j.daily;
-    const days = d.time.map((t, i) => ({ date: t, tmax: Math.round(d.temperature_2m_max[i]), tmin: Math.round(d.temperature_2m_min[i]),
+    const days = d.time.map((t, i) => ({ date: t, tmax: Math.round(d.temperature_2m_max[i]), tmaxF: Math.round(d.temperature_2m_max[i] * 9 / 5 + 32), tmin: Math.round(d.temperature_2m_min[i]),
       rain: d.precipitation_probability_max?.[i] ?? 0, code: d.weather_code?.[i] ?? 0 }));
     setPref('weatherCache', { lat: loc.lat, lon: loc.lon, name: loc.name, fetched: Date.now(), days });
     return true;
@@ -1890,8 +1918,9 @@ function wxIcon(code) {
   return '☁️';
 }
 function wxLineHtml() {
-  const w = weatherFor(todayStr());
-  return w ? ` · ${wxIcon(w.code)} ${w.tmax}°C${w.rain >= 40 ? ` · ${w.rain}% rain` : ''} · ${esc(pref('weatherLoc', DEFAULT_LOC).name)}` : '';
+  const w = weatherFor(todayStr()), loc = pref('weatherLoc', null);
+  if (!loc) return ' · <button type="button" class="link small" id="addTown">Add your town for the weather</button>';
+  return w ? ` · ${wxIcon(w.code)} ${temp(w)}${w.rain >= 40 ? ` · ${w.rain}% rain` : ''} · ${esc(loc.name)}` : '';
 }
 
 // ---------- Suggestion context ----------
@@ -1931,7 +1960,7 @@ async function renderSuggestBox() {
   const own = '<p class="center"><a class="ownlink" href="#/log/new">Choose my own outfit</a></p>';
   if (!c) {
     box.innerHTML = `${chips}<div class="card empty">${usable < 3
-      ? `<p>Add at least a top, a bottom and a pair of shoes, and WearWise will suggest what to wear.</p><a class="btn primary" href="#/add">Add clothes</a>`
+      ? `<p>Add at least a top, a bottom and a pair of shoes, and WearWise will suggest what to wear.</p><a class="btn primary" href="#/add">Add clothes</a>${state.items.length ? '' : '<p class="mt8"><button class="link small" id="restoreHere">I have a WearWise backup</button></p>'}`
       : `<p>No complete outfit for ${esc(occ)} right now${s.shortage ? `: ${esc(s.shortage)}` : ''}.</p>`}</div>${usable ? own : ''}`;
   } else {
     const saved = state.outfits.some(o => comboKey(o.itemIds) === comboKey(c.items.map(x => x.id)));
@@ -2085,48 +2114,159 @@ async function renderOutfits() {
 }
 
 // ---------- Settings: weather and suggestions ----------
+const optionHtml = (list, on) => list.map(([v, l]) => `<option value="${esc(v)}" ${v === on ? 'selected' : ''}>${esc(l)}</option>`).join('');
 function suggestSettingsHtml() {
-  const loc = pref('weatherLoc', DEFAULT_LOC);
+  const loc = pref('weatherLoc', null), r = region();
   const rd = Number(pref('repeatDays', 14));
-  return `    <p class="small">Weather location: <b>${esc(loc.name)}</b></p>
-    <div class="row gap wrap"><button class="btn ghost sm" id="wxGps">Use my location</button></div>
-    <div class="row gap mt"><input class="search nomargin" id="wxQ" type="search" placeholder="Or type a town"><button class="btn ghost sm" id="wxFind">Find</button></div>
-    <div id="wxResults" class="hist"></div>
-    <label class="field mt">Avoid repeating items worn in the last
+  return `    <label class="field">Country<select id="rgCountry">${optionHtml(countryList(), r.country)}</select></label>
+    <label class="field mt">Currency<select id="rgCurrency">${optionHtml(currencyList(), r.currency)}</select></label>
+    <label class="field mt">Temperature<select id="rgUnit">${optionHtml([['C', 'Celsius (°C)'], ['F', 'Fahrenheit (°F)']], r.unit)}</select></label>
+    <div class="title-row mt"><p class="small nomargin">Town for the weather: <b>${loc ? esc(loc.name) : 'not chosen'}</b></p><button class="btn ghost sm" id="wxChange">${loc ? 'Change' : 'Choose'}</button></div>
+    <hr class="sep">
+    <label class="field">Avoid repeating items worn in the last
       <select id="repeatDays">${[7, 14, 21, 30].map(n => `<option value="${n}" ${n === rd ? 'selected' : ''}>${n} days</option>`).join('')}</select></label>
     <button class="link small" id="fbReset">Clear my likes and dislikes (${state.feedback.length})</button>`;
 }
-function bindSuggestSettings() {
+// Choosing a town, from Today or from Settings.
+function townSheet() {
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap';
+  el.innerHTML = `<div class="sheet form" role="dialog" aria-modal="true"><h3>Where are you?</h3>
+    <p class="small muted">WearWise uses your town only for the weather.</p>
+    <button class="btn ghost block" id="wxGps">Use my location</button>
+    <form class="row gap mt8" id="wxForm"><input class="search nomargin" id="wxQ" type="search" placeholder="Or type a town" aria-label="Town"><button class="btn primary sm" id="wxFind">Find</button></form>
+    <div id="wxResults" class="hist"></div>
+    <button type="button" class="btn ghost block mt8" data-close>Close</button></div>`;
+  const $ = id => el.querySelector('#' + id);
+  el.addEventListener('click', e => { if (e.target === el || e.target.closest('[data-close]')) el.remove(); });
   const setLoc = async loc => {
-    setPref('weatherLoc', loc); state.sugg = null;
-    toast(`Weather location set to ${loc.name}`);
-    await refreshWeather(true); renderSettings();
+    el.remove(); setPref('weatherLoc', loc); state.sugg = null;
+    toast(`Weather set to ${loc.name}`);
+    await refreshWeather(true); await refreshScreen();
   };
-  document.getElementById('wxGps')?.addEventListener('click', () => {
+  $('wxGps').onclick = () => {
     if (!navigator.geolocation) { toast('Location is not available on this device.'); return; }
     navigator.geolocation.getCurrentPosition(
       p => setLoc({ lat: Math.round(p.coords.latitude * 1000) / 1000, lon: Math.round(p.coords.longitude * 1000) / 1000, name: 'My location' }),
       () => toast('Location permission was not given. Type your town instead.', 4000), { timeout: 15000 });
-  });
-  document.getElementById('wxFind')?.addEventListener('click', async () => {
-    const q = document.getElementById('wxQ').value.trim();
-    const out = document.getElementById('wxResults');
+  };
+  $('wxForm').onsubmit = async e => {
+    e.preventDefault();
+    const q = $('wxQ').value.trim(), out = $('wxResults');
     if (!q) return;
     if (!navigator.onLine) { toast('You are offline.'); return; }
     out.innerHTML = '<p class="small muted">Searching…</p>';
     try {
       const r = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=en&format=json`);
-      const j = await r.json();
-      const res = j.results || [];
+      const res = (await r.json()).results || [];
       out.innerHTML = res.length ? res.map((x, i) => `<a href="#" data-i="${i}"><span>${esc(x.name)}</span><span class="muted">${esc([x.admin1, x.country].filter(Boolean).join(', '))}</span></a>`).join('') : '<p class="small muted">No places found.</p>';
-      out.onclick = e => {
-        const a = e.target.closest('[data-i]'); if (!a) return;
-        e.preventDefault();
+      out.onclick = ev => {
+        const a = ev.target.closest('[data-i]'); if (!a) return;
+        ev.preventDefault();
         const x = res[Number(a.dataset.i)];
         setLoc({ lat: x.latitude, lon: x.longitude, name: x.name });
       };
     } catch { out.innerHTML = '<p class="small muted">Search failed. Try again.</p>'; }
+  };
+  document.body.appendChild(el);
+}
+document.addEventListener('click', e => {
+  if (e.target.closest('#addTown')) townSheet();
+  else if (e.target.closest('#restoreHere')) chooseBackup();
+});
+
+// ---------- Backup and restore ----------
+const BACKUP_PREFS = ['repeatDays', 'reminderOn', 'reminderTime', 'askLaundry', 'autoBg', 'idleDays', 'insightMonths', 'weatherLoc', 'options', 'region'];
+function backupHtml() {
+  return `<p class="small">One file with everything in your wardrobe, photos included. Keep it somewhere other than this phone, such as Google Drive or your email.</p>
+    <div class="row gap wrap"><button class="btn primary sm" id="bkMake">Make a backup</button><button class="btn ghost sm" id="bkRestore">Restore a backup</button></div>`;
+}
+function bindBackup() {
+  document.getElementById('bkRestore').onclick = chooseBackup;
+  document.getElementById('bkMake').onclick = async e => {
+    if (!hasRecords() && !state.wishes.length) { toast('Nothing to back up yet. Add some clothes first.', 4000); return; }
+    const btn = e.target; btn.disabled = true; btn.textContent = 'Preparing…';
+    try {
+      const prefs = Object.fromEntries(BACKUP_PREFS.map(k => [k, pref(k, null)]).filter(([, v]) => v !== null));
+      const b = await makeBackup(APP_VERSION, prefs);
+      saveBackupSheet(b);
+    } catch (err) { console.error(err); toast('The backup could not be made. Close other apps and try again.', 5000); }
+    btn.disabled = false; btn.textContent = 'Make a backup';
+  };
+}
+// The file is saved from its own tap, because phones only allow saving or sharing straight after a tap.
+function saveBackupSheet({ blob, items, photos }) {
+  const name = `WearWise backup ${todayStr()}.wearwise`;
+  const file = new File([blob], name, { type: 'application/octet-stream' });
+  const share = isIOS() && navigator.canShare?.({ files: [file] });
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap';
+  el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true"><h3>Your backup is ready</h3>
+    <p>${items} item${items === 1 ? '' : 's'} and ${photos} photo${photos === 1 ? '' : 's'}, ${(blob.size / 1048576).toFixed(1)} MB.</p>
+    <p class="small muted">${share ? 'Tap Save the file, then choose Save to Files or another place.' : 'It goes to your Downloads. Then copy it to Google Drive or email it to yourself.'}</p>
+    <div class="row gap"><button class="btn ghost" data-a="no">Cancel</button><button class="btn primary" data-a="save">Save the file</button></div></div>`;
+  el.addEventListener('click', async e => {
+    const a = e.target.dataset.a;
+    if (a !== 'save') { if (a || e.target === el) el.remove(); return; }
+    if (share) {
+      try { await navigator.share({ files: [file] }); } catch (err) { if (err.name !== 'AbortError') toast('The file could not be saved. Try again.', 4000); return; }
+    } else {
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(file); link.download = name;
+      document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    }
+    el.remove(); setPref('lastBackup', todayStr()); toast('Backup saved');
+    if (location.hash === '#/settings') renderSettings();
   });
+  document.body.appendChild(el);
+}
+function chooseBackup() {
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.id = 'bkFile'; inp.hidden = true;
+  inp.onchange = async () => {
+    const file = inp.files[0]; inp.remove();
+    if (!file) return;
+    try {
+      const b = await openBackup(file);
+      const n = b.data.items.length;
+      if (!(await confirmSheet('Restore this backup?', `It was made on ${fmtDate(b.createdAt)} and holds ${n} item${n === 1 ? '' : 's'} and ${b.photos.length} photo${b.photos.length === 1 ? '' : 's'}. ${hasRecords() ? 'It is added to what is on this phone. Newer changes here are kept, and anything you deleted since the backup comes back.' : 'Everything in it will be put on this phone.'}`, 'Restore'))) return;
+      const empty = !hasRecords();
+      const changed = await restoreBackup(b, (i, all) => toast(`Restoring photo ${i} of ${all}…`, 60000));
+      restorePrefs(b.prefs || {}, empty);
+      [...state.thumbs.keys()].forEach(dropThumb);
+      await loadP4(); await loadP3(); await loadItems(); await loadLogs(); await recalcWear();
+      toast(changed ? 'Backup restored' : 'Everything in this backup is already here', 4000);
+      refreshWeather(true).then(ok => ok && refreshScreen());
+      syncNow(false);
+      route();
+    } catch (err) {
+      console.warn(err);
+      toast(err.plain ? err.message : err.name === 'QuotaExceededError' ? 'There is not enough space on this phone. Free some space and try again.' : 'The backup could not be restored. Try again.', 6000);
+    }
+  };
+  document.body.appendChild(inp); inp.click();
+}
+// Choices from the backup fill in what this phone does not have yet. On an empty phone they all apply.
+function restorePrefs(p, empty) {
+  const names = a => Array.isArray(a) && a.every(x => typeof x === 'string' && x.length < 100);
+  const valid = {
+    options: v => names(v?.on) && v.on.length && names(v.custom || []), region: validRegion, reminderTime: v => /^\d\d:\d\d$/.test(v),
+    weatherLoc: v => Number.isFinite(v?.lat) && Number.isFinite(v?.lon) && typeof v.name === 'string'
+  };
+  for (const k of BACKUP_PREFS) {
+    const v = p[k], now = pref(k, null);
+    if (v == null || !(valid[k] || (x => ['number', 'boolean'].includes(typeof x)))(v)) continue;
+    if (empty || now === null || (k === 'region' && now.guess)) setPref(k, k === 'options' ? { ...v, custom: v.custom || [] } : v);
+  }
+}
+
+function bindSuggestSettings() {
+  const redraw = msg => { state.sugg = null; toast(msg); renderSettings(); };
+  document.getElementById('rgCountry').onchange = e => { saveRegion(defaultsFor(e.target.value)); redraw(`Set to ${countryName(e.target.value)}`); };
+  document.getElementById('rgCurrency').onchange = e => { saveRegion({ currency: e.target.value }); redraw('Currency changed. Prices you saved keep the same number.'); };
+  document.getElementById('rgUnit').onchange = e => { saveRegion({ unit: e.target.value }); redraw('Saved'); };
+  document.getElementById('wxChange').onclick = townSheet;
   document.getElementById('repeatDays')?.addEventListener('change', e => { setPref('repeatDays', Number(e.target.value)); state.sugg = null; toast('Saved'); });
   document.getElementById('fbReset')?.addEventListener('click', async () => {
     if (!(await confirmSheet('Clear likes and dislikes?', 'Outfits you marked “Not for me” may be suggested again.', 'Clear'))) return;
@@ -2181,7 +2321,7 @@ async function renderPlanner() {
       const trip = state.trips.find(t => ds >= t.start && ds <= t.end);
       return `<div class="card planday">
         <div class="title-row"><div><b>${esc(dayLabel(ds))}</b>${trip ? ` <span class="tag">✈ ${esc(trip.name)}</span>` : ''}
-          ${w ? `<div class="small muted">${wxIcon(w.code)} ${w.tmax}°C · ${w.rain}% rain</div>` : ''}</div>
+          ${w ? `<div class="small muted">${wxIcon(w.code)} ${temp(w)} · ${w.rain}% rain</div>` : ''}</div>
           <a class="btn ghost sm" href="#/plan/new/${ds}">${ps.length ? '+' : 'Plan'}</a></div>
         ${ps.map(p => planSummaryHtml(p)).join('')}
       </div>`;
@@ -2222,7 +2362,7 @@ async function renderPlan(arg, arg2) {
     <div class="title-row"><h1>${d.isNew ? 'Plan an outfit' : 'Edit plan'}</h1><button class="btn ghost sm" id="plCancel">Cancel</button></div>
     <form id="plForm" class="form" autocomplete="off">
       <label class="field">Date<input type="date" name="date" value="${esc(plan.date)}" min="${todayStr()}"></label>
-      ${w ? `<p class="small muted">${wxIcon(w.code)} Forecast ${w.tmax}°C max · ${w.rain}% chance of rain</p>` : ''}
+      ${w ? `<p class="small muted">${wxIcon(w.code)} Forecast ${temp(w)} max · ${w.rain}% chance of rain</p>` : ''}
       <div class="field"><div class="chips scroll" id="occChips">
         ${occasions.map(o => `<button type="button" class="chip ${plan.occasion === o ? 'on' : ''}" data-occ="${esc(o)}">${esc(o)}</button>`).join('')}
       </div></div>
@@ -2307,10 +2447,10 @@ async function renderTrips() {
     ${upcoming.length ? `<div class="card"><h2>Upcoming</h2><div class="hist">${upcoming.map(row).join('')}</div></div>` : ''}
     <details class="card fold" ${upcoming.length ? '' : 'open'}><summary><b>New trip</b></summary>
     <form class="form foldbody" id="tripForm" autocomplete="off">
-      <label class="field">Trip name<input name="name" required placeholder="e.g. Lagos conference"></label>
+      <label class="field">Trip name<input name="name" required placeholder="e.g. Weekend away"></label>
       <div class="two"><label class="field">First day<input type="date" name="start" required min="${today}" value="${today}"></label>
       <label class="field">Last day<input type="date" name="end" required min="${today}" value="${addDays(today, 2)}"></label></div>
-      <label class="field">Destination <span class="muted small">(optional, for the forecast)</span><input name="dest" placeholder="e.g. Lagos"></label>
+      <label class="field">Destination <span class="muted small">(optional, for the forecast)</span><input name="dest" placeholder="e.g. Paris"></label>
       <button class="btn primary block" type="submit">Create trip</button>
     </form></details>
     ${past.length ? `<div class="card soft"><h2>Past trips</h2><div class="hist">${past.map(row).join('')}</div></div>` : ''}`;
@@ -2425,7 +2565,7 @@ function bars(rows, opts = {}) {
   return `<div class="bars">${rows.map(r => `<div class="bar">
     <span class="bl">${r.sw ? `<i class="sw" style="background:${r.sw}"></i>` : ''}${esc(r.label)}</span>
     <span class="bt"><span class="bf" style="width:${Math.max(3, Math.round(100 * r.n / max))}%"></span></span>
-    <span class="bn">${opts.money ? naira(r.n) : r.n}</span></div>`).join('')}</div>`;
+    <span class="bn">${opts.money ? money(r.n) : r.n}</span></div>`).join('')}</div>`;
 }
 
 async function renderInsights() {
@@ -2484,8 +2624,8 @@ async function renderInsights() {
     ${periodLogs.length ? fold('inWorn', 'Most and least worn', most[0] ? `Most worn: ${itemName(most[0])}` : '', `
       <p class="small muted">Most worn</p><div class="hist">${most.map(i => itemLink(i, `${wornCount[i.id]}×`)).join('')}</div>
       <p class="small muted mt">Least worn</p><div class="hist">${least.map(i => itemLink(i, `${wornCount[i.id] || 0}×`)).join('')}</div>`) : ''}
-    ${cpw.length ? fold('inCost', 'Cost per wear', `Clothes with a cost: ${naira(value)} in total`, `
-      <p class="small muted">Highest first. Wear these more to get your money’s worth.</p><div class="hist">${cpw.slice(0, 10).map(({ i, v }) => itemLink(i, `${naira(v)} · ${i.timesWorn || 0}×`)).join('')}</div>`) : ''}
+    ${cpw.length ? fold('inCost', 'Cost per wear', `Clothes with a cost: ${money(value)} in total`, `
+      <p class="small muted">Highest first. Wear these more to get your money’s worth.</p><div class="hist">${cpw.slice(0, 10).map(({ i, v }) => itemLink(i, `${money(v)} · ${i.timesWorn || 0}×`)).join('')}</div>`) : ''}
     ${byOcc.length ? fold('inOcc', 'What you dressed for this month', byOcc[0].label + ' most often', bars(byOcc)) : ''}
     ${inUse.length ? fold('inMix', 'Wardrobe mix', 'By type, formality and colour', `
       <p class="small muted">By type</p>${bars(bySlot)}
@@ -2519,7 +2659,7 @@ function findGaps() {
   const casualShoes = count(i => i.slot === 'footwear' && i.formality <= 2);
   const casualTops = count(i => (i.slot === 'top' || i.slot === 'full') && i.formality <= 2);
   if (!state.items.length) return [];
-  if (formalTops < 2) gaps.push(`Only ${formalTops} clean formal top${formalTops === 1 ? '' : 's'} or native outfit${formalTops === 1 ? '' : 's'} (formality 4–5).`);
+  if (formalTops < 2) gaps.push(`Only ${formalTops} clean formal top${formalTops === 1 ? '' : 's'} or ${region().country === 'NG' ? 'native' : 'traditional'} outfit${formalTops === 1 ? '' : 's'} (formality 4–5).`);
   if (formalBottoms < 2 && formalFull < 2) gaps.push(`Only ${formalBottoms} clean pair${formalBottoms === 1 ? '' : 's'} of formal trousers.`);
   if (formalShoes < 2) gaps.push(`Only ${formalShoes} clean pair${formalShoes === 1 ? '' : 's'} of formal shoes. Black and brown cover most outfits.`);
   if (formalBottoms && belts < 2) gaps.push(`Only ${belts} belt${belts === 1 ? '' : 's'}. A black and a brown belt match most shoes.`);
@@ -2552,6 +2692,7 @@ if ('serviceWorker' in navigator) {
   await loadLogs();
   await loadP3();
   await loadP4();
+  checkRegion();
   checkOldOptions();
   if (!cloud.configured) { enterApp(); return; }
   // Show the wardrobe on this phone straight away. Google sign-in and sync catch up in the background.
