@@ -2,7 +2,7 @@
 import { db } from './db.js';
 import { cloud } from './cloud.js';
 import {
-  loadImageFile, removeBackground, trimTransparent, applyEdits, compress, detectColours,
+  loadImageFile, removeBackground, trimTransparent, smoothCreases, applyEdits, compress, detectColours,
   COLOURS, COLOUR_HEX, MAX_SAVE, THUMB
 } from './image.js';
 import { suggest, pickDistinct, mainOf, alternatives, matesOf, comboKey, OPTION_LIST, SAME_AS, sameOccasion } from './suggest.js';
@@ -13,7 +13,7 @@ import { guessCountry, defaultsFor, isCountry, isCurrency, weekStart, countryNam
 import { makeBackup, openBackup, restoreBackup } from './backup.js';
 import { prepareBackground } from './background.js';
 
-export const APP_VERSION = '4.6.0';
+export const APP_VERSION = '4.7.0';
 
 // ---------- Reference lists ----------
 const SLOTS = [['top', 'Tops'], ['bottom', 'Bottoms'], ['full', 'Full outfits'], ['outer', 'Outer layers'], ['footwear', 'Footwear'], ['accessory', 'Accessories']];
@@ -339,12 +339,13 @@ async function route() {
   const fn = routes[name] || renderToday;
   document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === ({ item: 'wardrobe', edit: 'wardrobe', editor: 'add', day: 'calendar', log: 'today', builder: 'today', outfits: 'today', planner: 'calendar', plan: 'calendar', trips: 'calendar', trip: 'calendar', insights: 'wardrobe', buy: 'add', check: 'add', wish: 'add', options: '' }[name] || name)));
   window.scrollTo(0, 0);
+  state.picking = null;
   try { await fn(...args); } catch (e) { console.error(e); $view.innerHTML = `<div class="card"><p>Something went wrong: ${esc(e.message)}</p></div>`; }
 }
 window.addEventListener('hashchange', route);
 // Redraws after news from the cloud, but never while the person is filling something in.
 async function refreshScreen() {
-  if (document.querySelector('.sheet-wrap') || /^#\/(editor|edit|log|plan|trip|check|wish|buy|options)/.test(location.hash) || $app.classList.contains('gate')) return;
+  if (document.querySelector('.sheet-wrap') || state.picking || /^#\/(editor|edit|log|plan|trip|check|wish|buy|options)/.test(location.hash) || $app.classList.contains('gate')) return;
   const y = window.scrollY;
   await route();
   window.scrollTo(0, y);
@@ -438,14 +439,16 @@ async function renderWardrobe() {
   const opt = (v, l, cur) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(l)}</option>`;
   const toTagCount = state.items.filter(i => i.needsTagging).length;
   $view.innerHTML = `
-    <div class="title-row"><h1>Wardrobe</h1><a class="small" href="#/insights">Insights ›</a></div>
+    <div class="title-row"><h1>Wardrobe</h1><span class="headlinks">${state.items.length ? '<button class="link small" id="selBtn">Select</button>' : ''}<a class="small" href="#/insights">Insights ›</a></span></div>
     <div class="searchrow"><input class="search" id="q" type="search" placeholder="Search your wardrobe…" value="${esc(f.q)}"><button class="btn ghost" id="fBtn"></button></div>
     <div class="chips scroll" id="slotChips">
       ${[['all', 'All'], ...(toTagCount ? [['totag', `To tag (${toTagCount})`]] : []), ...SLOTS]
         .map(([v, l]) => `<button class="chip ${f.slot === v ? 'on' : ''}" data-v="${v}">${esc(l)}</button>`).join('')}
     </div>
     <div id="fNote"></div>
-    <div id="grid" class="grid"></div>`;
+    <div id="grid" class="grid"></div>
+    <div id="selBar"></div>`;
+  bindSelecting();
   const rerender = () => renderGrid();
   const q = document.getElementById('q');
   q.oninput = () => { f.q = q.value.trim(); rerender(); };
@@ -486,6 +489,59 @@ async function renderWardrobe() {
   renderGrid();
 }
 
+// Choosing several clothes at once, with the Select button or by holding a finger on one.
+function bindSelecting() {
+  const btn = document.getElementById('selBtn'), bar = document.getElementById('selBar');
+  let held = false;
+  const show = () => {
+    const sel = state.picking;
+    btn && (btn.textContent = sel ? 'Cancel' : 'Select');
+    document.querySelectorAll('#grid .tile').forEach(t => { const on = !!sel?.has(t.dataset.id); t.classList.toggle('on', on); if (sel) t.setAttribute('aria-pressed', on); else t.removeAttribute('aria-pressed'); });
+    document.getElementById('grid')?.classList.toggle('picking', !!sel);
+    if (!sel) { bar.innerHTML = ''; return; }
+    const chosen = state.items.filter(i => sel.has(i.id)), n = chosen.length;
+    const isSet = n > 1 && !!chosen[0].setId && chosen.every(i => i.setId === chosen[0].setId) && matesOf(chosen[0], state.items).length === n - 1;
+    bar.innerHTML = `<div class="savebar selbar"><span class="small" aria-live="polite">${n ? `${n} selected` : 'Tap the clothes you want'}</span>
+      <div class="two"><button class="btn ghost" id="selSet" ${n > 1 ? '' : 'disabled'}>${isSet ? 'Separate the set' : 'Make a set'}</button><button class="btn danger" id="selDel" ${n ? '' : 'disabled'}>Delete</button></div></div>`;
+    document.getElementById('selDel').onclick = async () => {
+      if (!(await confirmSheet(n === 1 ? 'Delete this item?' : `Delete these ${n} items?`, `The photo${n === 1 ? '' : 's'} and all details will be removed for good. To keep the history of an item, open it and retire it instead.`, 'Delete', true))) return;
+      await deleteItems(chosen);
+      state.picking = null; toast(n === 1 ? 'Item deleted' : `${n} items deleted`); renderWardrobe();
+    };
+    document.getElementById('selSet').onclick = async () => {
+      if (!isSet && chosen.some(i => !i.category || i.needsTagging || i.status === 'retired')) { toast('Only clothes in use that have a category can be in a set.', 4000); return; }
+      const setId = isSet ? '' : uid();
+      for (const i of chosen) { i.setId = setId; await saveItem(i); }
+      state.picking = null; toast(isSet ? 'No longer a set' : 'Saved. They will always be worn together.'); await renderWardrobe();
+      if (!isSet) document.querySelector(`.setbox [data-id="${chosen[0].id}"]`)?.scrollIntoView({ block: 'center' });
+    };
+  };
+  const flip = id => { const s = state.picking; if (s.has(id)) s.delete(id); else s.add(id); show(); };
+  btn?.addEventListener('click', () => { state.picking = state.picking ? null : new Set(); show(); });
+  const grid = document.getElementById('grid');
+  grid.addEventListener('pointerdown', () => { held = false; });
+  grid.addEventListener('contextmenu', e => {
+    const t = e.target.closest('.tile'); if (!t) return;
+    e.preventDefault(); held = true;
+    if (!state.picking) { state.picking = new Set([t.dataset.id]); show(); }
+  });
+  grid.addEventListener('click', e => {
+    const t = e.target.closest('.tile'); if (!t || !(state.picking || held)) return;
+    e.preventDefault();
+    if (held) held = false; else flip(t.dataset.id);
+  });
+  state.showPicking = show;
+}
+async function deleteItems(list) {
+  for (const it of list) {
+    if (it.photoKey) { await db.deletePhoto(it.photoKey); dropThumb(it.photoKey); }
+    const tomb = { id: it.id, deleted: true, updatedAt: new Date().toISOString() };
+    await db.putItem(tomb);
+    cloud.pushItem(tomb);
+  }
+  await loadItems();
+}
+
 async function renderGrid() {
   const grid = document.getElementById('grid');
   if (!grid) return;
@@ -495,12 +551,21 @@ async function renderGrid() {
     return;
   }
   if (!list.length) { grid.innerHTML = '<p class="muted center span">Nothing to show here.</p>'; return; }
-  grid.innerHTML = list.map(i => `
-    <a class="tile ${i.status !== 'clean' ? 'dim' : ''}" href="#/item/${i.id}">
+  const tile = i => `
+    <a class="tile ${i.status !== 'clean' ? 'dim' : ''} ${state.picking?.has(i.id) ? 'on' : ''}" href="#/item/${i.id}" data-id="${i.id}">
       <div class="ph" data-key="${esc(i.photoKey || '')}"></div>
       <div class="cap">${esc(itemName(i))}</div>
       ${i.needsTagging ? '<span class="badge warn">To tag</span>' : i.status !== 'clean' ? `<span class="badge">${esc(STATUS[i.status] || '')}</span>` : ''}
-    </a>`).join('');
+      ${matesOf(i, state.items).length && together(i).length < 2 ? '<span class="badge right">Set</span>' : ''}
+      <span class="tick">✓</span>
+    </a>`;
+  // Pieces of a set are shown side by side in one frame, where the first of them would be.
+  const together = i => i.setId ? list.filter(x => x.setId === i.setId) : [i];
+  grid.innerHTML = list.map(i => {
+    const set = together(i);
+    return set.length < 2 ? tile(i) : set[0] === i ? `<div class="setbox span"><b>Worn together</b><div class="grid">${set.map(tile).join('')}</div></div>` : '';
+  }).join('');
+  if (state.picking) state.showPicking();
   for (const ph of grid.querySelectorAll('.ph')) {
     const url = await thumbUrl(ph.dataset.key);
     if (url) ph.style.backgroundImage = `url("${url}")`; else ph.classList.add('noimg');
@@ -616,8 +681,8 @@ async function runBgRemoval() {
 // Correcting a cut-out by hand: rub out what was left behind, bring back what was lost.
 function touchUp(d) {
   const none = { top: 0, bottom: 0, left: 0, right: 0 }, turn = ((d.rotation % 360) + 360) % 360;
-  const photo = applyEdits(d.source, turn, none), W = photo.width, H = photo.height;
-  let mask = applyEdits(d.full, turn, none), mode = 'out', before = [], stroke = null, pinch = null, zoom = { s: 1, x: 0, y: 0 }, queued = false;
+  const plain = applyEdits(d.source, turn, none), W = plain.width, H = plain.height;
+  let mask = applyEdits(d.full, turn, none), creases = !!d.creases, photo = creases ? smoothCreases(plain, mask) : plain, mode = 'out', before = [], stroke = null, pinch = null, zoom = { s: 1, x: 0, y: 0 }, queued = false;
   const fingers = new Map();
   const el = document.createElement('div');
   el.className = 'touch';
@@ -627,6 +692,7 @@ function touchUp(d) {
     <div class="tustage"><canvas width="${W}" height="${H}"></canvas></div>
     <div class="two"><button class="btn" data-mode="out">Rub out</button><button class="btn" data-mode="in">Bring back</button></div>
     <label class="field">Brush size<input type="range" id="tuSize" min="8" max="70" value="26"></label>
+    <button class="btn ghost" data-a="creases"></button>
     <div class="two"><button class="btn ghost" data-a="cancel">Cancel</button><button class="btn primary" data-a="done">Done</button></div>`;
   const stage = el.querySelector('.tustage'), view = el.querySelector('canvas'), v = view.getContext('2d'), size = el.querySelector('#tuSize');
   const copy = c => { const o = document.createElement('canvas'); o.width = W; o.height = H; o.getContext('2d').drawImage(c, 0, 0); return o; };
@@ -650,6 +716,9 @@ function touchUp(d) {
     el.querySelectorAll('[data-mode]').forEach(b => { b.classList.toggle('primary', b.dataset.mode === m); b.classList.toggle('ghost', b.dataset.mode !== m); b.setAttribute('aria-pressed', b.dataset.mode === m); });
     el.querySelector('#tuHint').textContent = `${m === 'out' ? 'Rub over anything that should not be there.' : 'Rub over the faint parts you want back.'} Use two fingers to zoom in.`;
   };
+  const creaseBtn = el.querySelector('[data-a=creases]');
+  const nameCreases = () => { creaseBtn.textContent = creases ? '✓ Creases smoothed. Tap to undo' : 'Smooth creases in the cloth'; creaseBtn.setAttribute('aria-pressed', creases); };
+  nameCreases();
   const undoBtn = el.querySelector('[data-a=undo]');
   const undo = () => { if (before.length) mask = before.pop(); undoBtn.disabled = !before.length; redraw(); };
   const point = e => { const r = view.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height, w: Number(size.value) * W / r.width }; };
@@ -689,8 +758,10 @@ function touchUp(d) {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.mode) setMode(b.dataset.mode);
     else if (b.dataset.a === 'undo') undo();
+    else if (b.dataset.a === 'creases') { creases = !creases; photo = creases ? smoothCreases(plain, mask) : plain; nameCreases(); redraw(); }
     else if (b.dataset.a === 'cancel') close();
     else if (b.dataset.a === 'done') {
+      d.creases = creases;
       const out = copy(photo), c = out.getContext('2d');
       c.globalCompositeOperation = 'destination-in'; c.drawImage(mask, 0, 0);
       d.full = applyEdits(out, (360 - turn) % 360, none); d.cut = trimTransparent(d.full);
@@ -731,6 +802,7 @@ function refreshPreview() {
   if (bgBtn) {
     bgBtn.textContent = d.useCut && d.cut ? 'Use original photo' : 'Remove background';
     bgBtn.disabled = d.busy;
+    bgBtn.hidden = !!d.fromCut;
     const tu = document.getElementById('tuBtn');
     if (tu) tu.hidden = !(d.useCut && d.cut && d.full);
   }
@@ -889,12 +961,13 @@ async function renderEditor() {
       const rec = await db.getPhoto(it.photoKey);
       if (!rec) { toast('No photo saved for this item.'); return; }
       d.source = await loadImageFile(rec.blob);
+      if (it.hasCutout) Object.assign(d, { full: d.source, cut: d.source, useCut: true, fromCut: true }); // the background is gone already
       d.photoChanged = true;
       renderEditor();
     };
     const newPhoto = () => pickFiles(false).then(async f => {
       if (!f[0]) return;
-      d.source = await loadImageFile(f[0]); d.cut = null; d.useCut = false; d.photoChanged = true; d.coloursTouched = false;
+      d.source = await loadImageFile(f[0]); d.cut = null; d.useCut = false; d.fromCut = false; d.creases = false; d.photoChanged = true; d.coloursTouched = false;
       renderEditor();
       if (pref('autoBg', true) && pref('bgReady', false)) runBgRemoval();
     });
@@ -1220,7 +1293,7 @@ function setHtml(it) {
 function setChoices(it) {
   const half = { top: 'bottom', bottom: 'top' }[it.slot], colour = (it.colours || [])[0];
   const rank = i => (i.setId && i.setId === it.setId ? 8 : 0) + (i.slot === half ? 4 : 0) + (TRADITIONAL.has(i.category) === TRADITIONAL.has(it.category) ? 2 : 0) + (colour && (i.colours || [])[0] === colour ? 1 : 0);
-  return state.items.filter(i => i.id !== it.id && i.category && !i.needsTagging && i.status !== 'retired' && (i.slot !== it.slot || i.slot === 'accessory'))
+  return state.items.filter(i => i.id !== it.id && i.category && !i.needsTagging && i.status !== 'retired' && (i.slot !== it.slot || !['top', 'bottom', 'outer', 'footwear'].includes(i.slot)))
     .sort((a, b) => rank(b) - rank(a) || (b.createdAt || '').localeCompare(a.createdAt || ''));
 }
 function setSheet(it, after, isNew) {
@@ -1293,7 +1366,8 @@ async function renderItem(id) {
         ${it.cost != null ? `<dt>Cost</dt><dd>${money(it.cost)}</dd>` : ''}
         <dt>Added</dt><dd>${fmtDate(it.createdAt)}</dd>
       </dl>`)}
-    ${wearHistoryHtml(it)}`;
+    ${wearHistoryHtml(it)}
+    <button class="btn danger-ghost block" id="itDelete">Delete this item</button>`;
 
   const setStatus = async (s, msg) => { it.status = s; await saveItem(it); toast(msg); renderItem(id); };
   document.getElementById('cleanBtn')?.addEventListener('click', () => setStatus('clean', 'Marked as clean'));
@@ -1304,19 +1378,16 @@ async function renderItem(id) {
   };
   const remove = async () => {
     if (!(await confirmSheet('Delete this item?', 'The photo and all its details will be removed for good. To keep its history, retire it instead.', 'Delete', true))) return;
-    if (it.photoKey) { await db.deletePhoto(it.photoKey); dropThumb(it.photoKey); }
-    const tomb = { id: it.id, deleted: true, updatedAt: new Date().toISOString() };
-    await db.putItem(tomb);
-    cloud.pushItem(tomb);
-    await loadItems();
+    await deleteItems([it]);
     toast('Item deleted');
     go('#/wardrobe');
   };
+  document.getElementById('itDelete').onclick = remove;
   document.getElementById('setBtn')?.addEventListener('click', () => setSheet(it, () => renderItem(id)));
+  fillThumbs($view);
   document.getElementById('itMenu').onclick = () => menuSheet(itemName(it), '', [
     ...(!it.needsTagging && it.category && it.status !== 'retired' ? [['Choose an outfit with this', () => go(`#/log/around/${it.id}`)]] : []),
-    ...(it.status !== 'retired' ? [['Retire: stop using it, keep its history', retire]] : []),
-    ['Delete', remove, true]
+    ...(it.status !== 'retired' ? [['Retire: stop using it, keep its history', retire]] : [['Use it again', () => setStatus('clean', 'Back in use')]])
   ]);
 }
 
@@ -1624,7 +1695,7 @@ async function renderLog(arg, arg2) {
       if (!o) { go('#/outfits'); return; }
       d = { log: { ...newLog(), itemIds: o.itemIds.filter(id => itemById(id)), occasion: o.occasions?.[0] || '', outfitId: o.id }, isNew: true, outfit: o };
     } else if (arg === 'around') {
-      d = { log: { ...newLog(), itemIds: itemById(arg2) ? [arg2] : [], occasion: todayOccasion() }, isNew: true };
+      d = { log: { ...newLog(), itemIds: itemById(arg2) ? [arg2, ...matesOf(itemById(arg2), state.items).filter(m => m.status === 'clean').map(m => m.id)] : [], occasion: todayOccasion() }, isNew: true };
     } else if (arg === 'new' || !arg) {
       let date = arg2 && /^\d{4}-\d\d-\d\d$/.test(arg2) ? arg2 : todayStr();
       if (date > todayStr()) date = todayStr();

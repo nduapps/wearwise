@@ -95,12 +95,15 @@ export function suggest(ctx) {
     const matesIn = (i, slot) => matesOf(i, ctx.items).filter(m => m.slot === slot);
     for (const t of tops) {
       const own = lockBottom ? [] : matesIn(t, 'bottom');
+      if (!lockBottom && matesIn(t, 'full').length) { if (lockTop) bases.push([t, ...matesIn(t, 'full')]); continue; }
       for (const b of own.length ? own : bottoms) {
+        if (!(lockTop && lockBottom) && matesIn(b, 'full').length) continue;
         // A piece of a set goes only with its own set, unless the person put the two together.
         if (!own.length && !(lockTop && lockBottom) && matesIn(b, 'top').length && !matesIn(b, 'top').includes(t)) continue;
         bases.push([t, b]);
       }
     }
+    if (lockBottom && !lockTop && matesIn(lockBottom, 'full').length) bases.push([lockBottom, ...matesIn(lockBottom, 'full')]);
     if (lockBottom && !lockTop) for (const t of matesIn(lockBottom, 'top')) if (!tops.includes(t)) bases.push([t, lockBottom]);
   }
   const byHand = locked.length > 1; // several pieces chosen by the person are left as they are
@@ -263,7 +266,8 @@ export function alternatives(outfit, slot, ctx, id) {
     const set = wholeSet(o, ctx.items);
     if (!set || (!CLOTHES.includes(slot) && set.some(m => CLOTHES.includes(m.slot) && !rest.includes(m)))) return null;
     const add = CLOTHES.includes(slot) ? set : [o];
-    let items = [...rest.filter(i => !add.some(a => a.slot === i.slot && a.slot !== 'accessory') && !add.includes(i)), ...add];
+    const clash = add.some(a => a.slot === 'full') ? CLOTHES : add.some(a => CLOTHES.includes(a.slot)) ? ['full'] : [];
+    let items = [...rest.filter(i => !clash.includes(i.slot) && !add.some(a => a.slot === i.slot && a.slot !== 'accessory') && !add.includes(i)), ...add];
     for (const s of ['top', 'bottom']) {
       if (items.some(i => i.slot === 'full' || i.slot === s)) continue;
       const other = bestBy((res.pool[s] || []).filter(x => !matesOf(x, ctx.items).some(m => CLOTHES.includes(m.slot))), x => score([...items, x]));

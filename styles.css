@@ -385,3 +385,20 @@ ul.plain li { margin: .25rem 0; }
 .sheet.set{display:flex;flex-direction:column;overflow:hidden}
 .sheet.set>*{flex:none}
 .sheet.set .pickgrid{flex:0 1 auto;grid-template-columns:repeat(3,minmax(0,1fr));min-height:0;overflow:auto}
+
+/* Selecting clothes, and sets in the wardrobe (4.7.0) */
+.headlinks{display:flex;align-items:center;gap:16px}
+.headlinks .link{min-height:44px}
+.tile .tick{display:none;position:absolute;top:10px;right:10px;width:26px;height:26px;border-radius:50%;background:var(--brand);color:#fff;place-items:center;font-size:.85rem}
+.tile.on{border-color:var(--brand);box-shadow:0 0 0 2px var(--brand)}
+.tile.on .tick{display:grid}
+.grid .tile{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+.badge.right{left:auto;right:10px}
+.tile.on .badge.right{display:none}
+.setbox{border:2px solid var(--accent,#c98a3d);border-radius:calc(var(--radius) + 4px);padding:8px}
+.setbox>b{display:block;font-size:.84rem;margin:0 2px 8px}
+#selBar{display:contents}
+.selbar{z-index:5;box-shadow:0 2px 12px rgba(0,0,0,.14)}
+.selbar span{text-align:center}
+#itDelete{margin-top:18px}
+[hidden]{display:none!important}

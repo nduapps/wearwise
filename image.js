@@ -158,3 +158,71 @@ export function detectColours(canvas, hasCutout) {
     .slice(0, 3)
     .map(([n]) => n);
 }
+
+// Evens out the light and dark of creases on plain cloth. Strong edges such as seams, pockets, buttons and embroidery stay,
+// and cloth with a bold pattern is left almost as it is. `mask` says which part of the photo is the item.
+export function smoothCreases(photo, mask) {
+  const W = photo.width, H = photo.height, s = Math.min(1, 480 / Math.max(W, H));
+  const w = Math.max(1, Math.round(W * s)), h = Math.max(1, Math.round(H * s)), n = w * h;
+  const small = c => { const o = document.createElement('canvas'); o.width = w; o.height = h; const x = o.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(c, 0, 0, w, h); return x.getImageData(0, 0, w, h).data; };
+  const pic = small(photo), al = small(mask), a = new Float32Array(n), L = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    a[i] = al[i * 4 + 3] > 230 && pic[i * 4 + 3] > 230 ? 1 : 0;
+    L[i] = Math.log(Math.max(0.03, (0.3 * pic[i * 4] + 0.59 * pic[i * 4 + 1] + 0.11 * pic[i * 4 + 2]) / 255));
+  }
+  const line = (src, out, from, step, len, r) => {
+    let sum = 0;
+    for (let i = 0; i < Math.min(r, len); i++) sum += src[from + i * step];
+    for (let i = 0; i < len; i++) {
+      if (i + r < len) sum += src[from + (i + r) * step];
+      if (i - r - 1 >= 0) sum -= src[from + (i - r - 1) * step];
+      out[from + i * step] = sum;
+    }
+  };
+  const box = (x, r) => {
+    const t = new Float64Array(n), o = new Float64Array(n);
+    for (let y = 0; y < h; y++) line(x, t, y * w, 1, w, r);
+    for (let c = 0; c < w; c++) line(t, o, c, w, h, r);
+    return o;
+  };
+  const area = {}, map = f => Float32Array.from(a, (_, i) => f(i));
+  // Average of the neighbourhood, counting only the item itself.
+  const mean = (x, r) => { const d = area[r] ||= box(a, r), m = box(map(i => x[i] * a[i]), r); return map(i => d[i] > 0.5 ? m[i] / d[i] : 0); };
+  const flat = (x, r, eps) => {
+    const m = mean(x, r), q = mean(map(i => x[i] * x[i]), r);
+    const k = map(i => { const v = Math.max(0, q[i] - m[i] * m[i]); return v / (v + eps); });
+    const kk = mean(k, r), bb = mean(map(i => m[i] - k[i] * m[i]), r);
+    return map(i => kk[i] * x[i] + bb[i]);
+  };
+  const base = flat(flat(L, 16, 0.05), 16, 0.05), big = mean(mean(base, 60), 60), near = mean(L, 1);
+  const m24 = mean(L, 24), q24 = mean(map(i => L[i] * L[i]), 24);
+  const plain = mean(map(i => Math.min(1, Math.max(0, (0.4 - Math.sqrt(Math.max(0, q24[i] - m24[i] * m24[i]))) / 0.16))), 24);
+  let gain = map(i => {
+    if (!a[i]) return 0;
+    const out = big[i] + (base[i] - big[i]) * 0.6 + (L[i] - base[i]) * 0.05 + (L[i] - near[i]) * 0.76;
+    return Math.min(1.7, Math.max(0.6, Math.exp((out - L[i]) * plain[i])));
+  });
+  const rim = mean(gain, 3);
+  gain = map(i => a[i] ? gain[i] : area[3][i] > 0.5 ? rim[i] : 1);
+
+  const out = document.createElement('canvas');
+  out.width = W; out.height = H;
+  const ctx = out.getContext('2d');
+  ctx.drawImage(photo, 0, 0);
+  const img = ctx.getImageData(0, 0, W, H), d = img.data;
+  for (let y = 0; y < H; y++) {
+    const fy = Math.min(h - 1, Math.max(0, (y + 0.5) * h / H - 0.5)), y0 = fy | 0, y1 = Math.min(h - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < W; x++) {
+      const o = (y * W + x) * 4;
+      if (!d[o + 3]) continue;
+      const fx = Math.min(w - 1, Math.max(0, (x + 0.5) * w / W - 0.5)), x0 = fx | 0, x1 = Math.min(w - 1, x0 + 1), tx = fx - x0;
+      const g = (gain[y0 * w + x0] * (1 - tx) + gain[y0 * w + x1] * tx) * (1 - ty) + (gain[y1 * w + x0] * (1 - tx) + gain[y1 * w + x1] * tx) * ty;
+      if (g > 1) { // lifts a shadow without making its colour stronger
+        const add = (0.3 * d[o] + 0.59 * d[o + 1] + 0.11 * d[o + 2]) * (g - 1);
+        d[o] += add; d[o + 1] += add; d[o + 2] += add;
+      } else { d[o] *= g; d[o + 1] *= g; d[o + 2] *= g; }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return out;
+}
