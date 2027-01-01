@@ -402,3 +402,6 @@ ul.plain li { margin: .25rem 0; }
 .selbar span{text-align:center}
 #itDelete{margin-top:18px}
 [hidden]{display:none!important}
+
+/* Several people on one phone, and failed saves (4.8.0) */
+.whose .btn.block{margin-bottom:10px}

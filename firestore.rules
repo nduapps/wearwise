@@ -1,9 +1,68 @@
 rules_version = '2';
+// WearWise security rules, version 4.8.0.
+// Paste all of this into Firebase console > Firestore Database > Rules, then Publish.
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Each signed-in person can read and write only their own wardrobe.
-    match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+
+    // Each signed-in person can use only their own wardrobe.
+    function me(u) { return request.auth != null && request.auth.uid == u; }
+
+    // Text of a sensible length, a short list, or a small table. An empty field is fine.
+    function text(d, k, n) { return !(k in d) || d[k] == null || (d[k] is string && d[k].size() <= n); }
+    function list(d, k, n) { return !(k in d) || d[k] == null || (d[k] is list && d[k].size() <= n && d[k].join('').size() <= n * 100); }
+    function num(d, k) { return !(k in d) || d[k] == null || d[k] is number || (d[k] is string && d[k].size() <= 20); }
+    function yes(d, k) { return !(k in d) || d[k] == null || d[k] is bool; }
+    function table(d, k, n) {
+      return !(k in d) || d[k] == null || (d[k] is map && d[k].size() <= n && d[k].keys().join('').size() <= n * 100);
+    }
+    function base(d, id) {
+      return d.id == id && id.size() <= 100 && text(d, 'createdAt', 40) && text(d, 'updatedAt', 40) && yes(d, 'deleted') && text(d, 'extra', 2000);
+    }
+
+    function item(d) {
+      return d.keys().hasOnly(['id', 'name', 'category', 'slot', 'formality', 'occasions', 'colours', 'pattern', 'fabric', 'weather', 'status', 'brand',
+          'purchaseDate', 'cost', 'timesWorn', 'lastWorn', 'photoKey', 'hasCutout', 'needsTagging', 'deleted', 'createdAt', 'updatedAt',
+          'retiredReason', 'retiredOn', 'idleSnooze', 'setId', 'extra'])
+        && text(d, 'name', 500) && text(d, 'category', 100) && text(d, 'slot', 30) && num(d, 'formality') && list(d, 'occasions', 100)
+        && list(d, 'colours', 50) && text(d, 'pattern', 100) && text(d, 'fabric', 100) && list(d, 'weather', 20) && text(d, 'status', 30)
+        && text(d, 'brand', 500) && text(d, 'purchaseDate', 40) && num(d, 'cost') && num(d, 'timesWorn') && text(d, 'lastWorn', 40)
+        && text(d, 'photoKey', 120) && yes(d, 'hasCutout') && yes(d, 'needsTagging') && text(d, 'retiredReason', 500) && text(d, 'retiredOn', 40)
+        && text(d, 'idleSnooze', 40) && text(d, 'setId', 100);
+    }
+    function wear(d) {
+      return d.keys().hasOnly(['id', 'date', 'occasion', 'itemIds', 'outfitId', 'tripId', 'logId', 'done', 'place', 'note', 'lookPhotoKey', 'deleted', 'createdAt', 'updatedAt', 'extra'])
+        && text(d, 'date', 40) && text(d, 'occasion', 100) && list(d, 'itemIds', 100) && text(d, 'outfitId', 100) && text(d, 'tripId', 100)
+        && text(d, 'logId', 100) && yes(d, 'done') && text(d, 'place', 500) && text(d, 'note', 5000) && text(d, 'lookPhotoKey', 120);
+    }
+    function outfit(d) {
+      return d.keys().hasOnly(['id', 'name', 'itemIds', 'occasions', 'formality', 'rating', 'saved', 'deleted', 'createdAt', 'updatedAt', 'extra'])
+        && text(d, 'name', 500) && list(d, 'itemIds', 100) && list(d, 'occasions', 100) && num(d, 'formality') && num(d, 'rating') && yes(d, 'saved');
+    }
+    function opinion(d) {
+      return d.keys().hasOnly(['id', 'kind', 'key', 'occasion', 'date', 'deleted', 'createdAt', 'updatedAt', 'extra'])
+        && text(d, 'kind', 30) && text(d, 'key', 5000) && text(d, 'occasion', 100) && text(d, 'date', 40);
+    }
+    function trip(d) {
+      return d.keys().hasOnly(['id', 'name', 'start', 'end', 'dest', 'dayOcc', 'extras', 'packed', 'deleted', 'createdAt', 'updatedAt', 'extra'])
+        && text(d, 'name', 500) && text(d, 'start', 40) && text(d, 'end', 40) && text(d, 'dest', 500)
+        && table(d, 'dayOcc', 400) && (d.get('dayOcc', null) == null || d.dayOcc.values().join('').size() <= 40000)
+        && table(d, 'packed', 2000) && (d.get('packed', null) == null || d.packed.values().toSet().hasOnly([true, false])) && (!('extras' in d) || (d.extras is list && d.extras.size() <= 300));
+    }
+    function choice(d) {
+      return d.keys().hasOnly(['id', 'on', 'custom', 'moved', 'guess', 'country', 'currency', 'unit', 'deleted', 'createdAt', 'updatedAt', 'extra'])
+        && d.id in ['options', 'region'] && list(d, 'on', 300) && list(d, 'custom', 300) && yes(d, 'moved') && yes(d, 'guess')
+        && text(d, 'country', 10) && text(d, 'currency', 10) && text(d, 'unit', 5);
+    }
+
+    match /users/{userId}/{col}/{id} {
+      allow read, delete: if me(userId);
+      allow create, update: if me(userId) && base(request.resource.data, id) && (
+        (col in ['items', 'wishlist'] && item(request.resource.data))
+        || (col in ['wearLogs', 'plans'] && wear(request.resource.data))
+        || (col == 'outfits' && outfit(request.resource.data))
+        || (col == 'feedback' && opinion(request.resource.data))
+        || (col == 'trips' && trip(request.resource.data))
+        || (col == 'settings' && choice(request.resource.data)));
     }
   }
 }

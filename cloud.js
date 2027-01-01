@@ -9,6 +9,7 @@ export const COLLECTIONS = ['items', 'wearLogs', 'outfits', 'feedback', 'plans',
 
 export const cloud = {
   deleting: false,
+  hold: false, // true until it is known whose wardrobe is open, so nothing is sent to the wrong account
   configured: !!(firebaseConfig && firebaseConfig.apiKey),
   ready: false,
   user: null,
@@ -40,6 +41,7 @@ export const cloud = {
       this._fb = { authMod, fsMod, auth, fs };
       try { await authMod.getRedirectResult(auth); } catch (e) { console.warn('redirect', e); }
       authMod.onAuthStateChanged(auth, user => {
+        if (user && user.uid !== this.user?.uid) this.hold = true;
         this.user = user ? { uid: user.uid, name: user.displayName || '', email: user.email || '' } : null;
         this.ready = true;
         this._emit();
@@ -110,7 +112,7 @@ export const cloud = {
 
   // Push one text record (never photos). Collections: items, wearLogs.
   async pushDoc(colName, obj) {
-    if (!this._fb || !this.user || this.deleting) return;
+    if (!this._fb || !this.user || this.deleting || this.hold) return;
     const { fsMod } = this._fb;
     const clean = JSON.parse(JSON.stringify(obj));
     fsMod.setDoc(fsMod.doc(this._col(colName), obj.id), clean).catch(e => console.warn('sync', e));

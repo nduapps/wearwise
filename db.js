@@ -1,12 +1,16 @@
 // WearWise local storage (IndexedDB). Photos never leave the phone.
-const DB_NAME = 'wearwise';
+// Each person who uses this phone has their own wardrobe. The first one keeps the original name.
+const isSpace = s => typeof s === 'string' && /^[a-z0-9]{1,24}$/.test(s);
+const spaceName = s => (isSpace(s) ? 'wearwise_' + s : 'wearwise');
+export const SPACE = (() => { try { const s = JSON.parse(localStorage.getItem('ww_space')); return isSpace(s) ? s : ''; } catch { return ''; } })();
+const DB_NAME = spaceName(SPACE);
 const DB_VERSION = 4;
 let dbPromise = null;
 
-function openDb() {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+const openDb = () => (dbPromise ||= openNamed(DB_NAME));
+function openNamed(name) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(name, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('items')) db.createObjectStore('items', { keyPath: 'id' });
@@ -21,11 +25,15 @@ function openDb() {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
-  return dbPromise;
 }
 
+// Told about every change that could not be saved, so the person always hears about it.
+let onFail = () => {};
+export const whenSaveFails = fn => { onFail = fn; };
+const report = e => { try { onFail(e); } catch (x) { console.error(x); } throw e; };
+
 function tx(store, mode, fn) {
-  return openDb().then(db => new Promise((resolve, reject) => {
+  const done = openDb().then(db => new Promise((resolve, reject) => {
     const t = db.transaction(store, mode);
     const s = t.objectStore(store);
     let result;
@@ -35,7 +43,25 @@ function tx(store, mode, fn) {
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error);
   }));
+  return mode === 'readwrite' ? done.catch(report) : done;
 }
+
+/** Copies everything in the open wardrobe, photos included, into another one. All of it arrives, or nothing does. */
+export async function copyWardrobe(space) {
+  const from = await openDb(), to = await openNamed(spaceName(space));
+  const names = [...from.objectStoreNames];
+  const get = (d, n, fn) => new Promise((resolve, reject) => { const r = fn(d.transaction(n).objectStore(n)); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+  try {
+    for (const n of names) {
+      for (const key of await get(from, n, s => s.getAllKeys())) {
+        const rec = await get(from, n, s => s.get(key));
+        await new Promise((resolve, reject) => { const t = to.transaction(n, 'readwrite'); t.objectStore(n).put(rec); t.oncomplete = resolve; t.onerror = t.onabort = () => reject(t.error); });
+      }
+    }
+    to.close();
+  } catch (e) { to.close(); dropWardrobe(space); throw e; }
+}
+export const dropWardrobe = space => { if (space && space !== SPACE) indexedDB.deleteDatabase(spaceName(space)); };
 
 export const db = {
   allItems: () => tx('items', 'readonly', s => s.getAll()),

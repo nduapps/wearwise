@@ -1,5 +1,5 @@
 // WearWise — Phase 1: wardrobe. Phase 2: wear logging, calendar, wear counts, laundry, reminder. Phase 3: weather, suggestions, builder. Phase 4: planner, trips, insights.
-import { db } from './db.js';
+import { db, SPACE, whenSaveFails, copyWardrobe } from './db.js';
 import { cloud } from './cloud.js';
 import {
   loadImageFile, removeBackground, trimTransparent, smoothCreases, applyEdits, compress, detectColours,
@@ -13,7 +13,7 @@ import { guessCountry, defaultsFor, isCountry, isCurrency, weekStart, countryNam
 import { makeBackup, openBackup, restoreBackup } from './backup.js';
 import { prepareBackground } from './background.js';
 
-export const APP_VERSION = '4.7.0';
+export const APP_VERSION = '4.8.0';
 
 // ---------- Reference lists ----------
 const SLOTS = [['top', 'Tops'], ['bottom', 'Bottoms'], ['full', 'Full outfits'], ['outer', 'Outer layers'], ['footwear', 'Footwear'], ['accessory', 'Accessories']];
@@ -55,7 +55,7 @@ const fmtDate = d => d ? (/^\d{4}-\d\d-\d\d$/.test(d) ? parseDay(d) : new Date(d
 const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
 const pref = (k, d) => { try { const v = localStorage.getItem('ww_' + k); return v === null ? d : JSON.parse(v); } catch { return d; } };
-const setPref = (k, v) => { try { localStorage.setItem('ww_' + k, JSON.stringify(v)); } catch {} };
+const setPref = (k, v) => { try { localStorage.setItem('ww_' + k, JSON.stringify(v)); } catch (e) { if (k !== 'weatherCache') notSaved(e); } };
 
 // ---------- Country, currency and temperature ----------
 // Saved as { id, country, currency, unit, updatedAt }. `guess` marks one worked out from the phone, `moved` one carried over from before 4.5.0.
@@ -75,7 +75,7 @@ function saveRegion(change) {
 function checkRegion() {
   if (validRegion(pref('region', null))) return;
   let used = hasRecords();
-  try { used = used || Object.keys(localStorage).some(k => k.startsWith('ww_') && !['ww_bgReady', 'ww_region'].includes(k)); } catch {}
+  try { used = used || Object.keys(localStorage).some(k => k.startsWith('ww_') && !['ww_bgReady', 'ww_region', ...PHONE_PREFS.filter(x => SPACE || PEOPLE_PREFS.includes(x)).map(x => 'ww_' + x)].includes(k)); } catch {}
   if (used) {
     setPref('region', { ...OLD_REGION, moved: true });
     if (!pref('weatherLoc', null)) setPref('weatherLoc', OLD_TOWN);
@@ -85,6 +85,25 @@ async function syncRegion(settings) {
   const remote = settings.find(r => r.id === 'region' && validRegion(r)), local = pref('region', null);
   if (remote && (!local || local.guess || remote.updatedAt > local.updatedAt)) setPref('region', remote);
   else if (local && !local.guess && (!remote || local.updatedAt > remote.updatedAt)) cloud.pushDoc('settings', local);
+}
+
+// Every change that could not be saved is announced, each time, and the screen goes back to what is really saved.
+function notSaved(e) {
+  console.error(e);
+  if (document.getElementById('notSaved')) return;
+  document.getElementById('toast').classList.remove('show');
+  const full = /quota|space|full/i.test(`${e?.name} ${e?.message}`);
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap'; el.id = 'notSaved';
+  el.innerHTML = `<div class="sheet" role="alertdialog" aria-modal="true"><h3>Your last change was not saved</h3>
+    <p>${full ? 'This phone has no space left. Delete some files, videos or apps you no longer need, then try again.' : 'The phone could not save it. Close WearWise fully, open it again and try once more.'}</p>
+    <p class="small muted">What you saved before is still here.</p>
+    <button class="btn primary block" data-a="ok">OK</button></div>`;
+  el.querySelector('[data-a=ok]').onclick = async () => {
+    el.remove();
+    try { await loadItems(); await loadLogs(); await loadP3(); await loadP4(); await refreshScreen(); } catch (x) { console.warn(x); }
+  };
+  document.body.appendChild(el);
 }
 
 function toast(msg, ms = 2600) {
@@ -184,7 +203,7 @@ function moveOldOptions() {
 function checkOldOptions() {
   if (pref('options', null) || pref('newUser', false)) return;
   let used = hasRecords();
-  try { used = used || Object.keys(localStorage).some(k => k.startsWith('ww_') && !['ww_bgReady', 'ww_region'].includes(k)); } catch {}
+  try { used = used || Object.keys(localStorage).some(k => k.startsWith('ww_') && !['ww_bgReady', 'ww_region', ...PHONE_PREFS.filter(x => SPACE || PEOPLE_PREFS.includes(x)).map(x => 'ww_' + x)].includes(k)); } catch {}
   if (used) moveOldOptions(); else setPref('newUser', true);
 }
 
@@ -1450,7 +1469,7 @@ async function renderSettings() {
     try { await cloud.signIn(); } catch (e) { toast(e.message, 4000); }
   });
   document.getElementById('outBtn')?.addEventListener('click', async () => {
-    if (await confirmSheet('Sign out?', 'Your wardrobe stays on this phone.', 'Sign out')) { setPref('skipSignIn', true); await cloud.signOut(); renderSettings(); }
+    if (await confirmSheet('Sign out?', shared() ? 'Your wardrobe stays on this phone, out of sight, and comes back when you sign in again.' : 'Your wardrobe stays on this phone.', 'Sign out')) { setPref('skipSignIn', true); await cloud.signOut(); if (!shared()) renderSettings(); }
   });
   document.getElementById('syncBtn')?.addEventListener('click', () => syncNow(true));
   document.getElementById('dlBg')?.addEventListener('click', async e => {
@@ -1487,18 +1506,19 @@ async function deleteEverything() {
   if (!cloud.user && !cloud.ready && pref('signedIn', '')) { toast('Still connecting to your account. Try again in a moment.', 4000); return; }
   const u = cloud.user;
   if (u && !navigator.onLine) { toast('Connect to the internet first, so your account can be deleted too.', 4000); return; }
+  const others = shared() ? ' Other people’s wardrobes on this phone are not touched.' : '';
   const ok = await typeDeleteSheet(u ? 'Delete your account and data?' : 'Delete everything on this phone?',
-    u ? `This removes the WearWise account for ${u.email}, everything synced to it, and all items, photos and outfits on this phone. It cannot be undone.`
-      : `This removes all items, photos and outfits from this phone. It cannot be undone.${cloud.configured ? ' If you signed in before, sign in again first to delete your account as well.' : ''}`);
+    u ? `This removes the WearWise account for ${u.email}, everything synced to it, and all items, photos and outfits on this phone. It cannot be undone.${others}`
+      : `This removes all items, photos and outfits from this phone. It cannot be undone.${others}${cloud.configured ? ' If you signed in before, sign in again first to delete your account as well.' : ''}`);
   if (!ok) return;
   const btn = document.getElementById('wipeBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Deleting…'; }
   try {
     if (u) await cloud.deleteAccount();
     await db.clearAll();
-    const keep = pref('bgReady', false);
-    Object.keys(localStorage).filter(k => k.startsWith('ww_')).forEach(k => localStorage.removeItem(k));
-    if (keep) setPref('bgReady', true);
+    const many = shared(), keep = many ? PEOPLE_PREFS.concat('bgReady') : ['bgReady'];
+    Object.keys(localStorage).filter(k => k.startsWith('ww_') && !keep.includes(k.slice(3))).forEach(k => localStorage.removeItem(k));
+    if (many) setPref('people', Object.fromEntries(Object.entries(people()).filter(([, s]) => s !== SPACE)));
     toast('Everything has been deleted');
     setTimeout(() => { history.replaceState(null, '', location.pathname); location.reload(); }, 1500);
   } catch (e) {
@@ -1515,9 +1535,88 @@ async function deleteEverything() {
   }
 }
 
+// ---------- Several people on one phone ----------
+// `people` says which wardrobe on this phone belongs to which account. These choices belong to the phone; all others belong to the open wardrobe.
+const PEOPLE_PREFS = ['space', 'spaces', 'people'];
+const PHONE_PREFS = [...PEOPLE_PREFS, 'signedIn', 'skipSignIn', 'bgReady', 'installDismissed', 'persistAsked', 'androidApp'];
+const people = () => pref('people', {});
+const spaces = () => pref('spaces', ['']);
+const ownerOf = space => Object.keys(people()).find(u => people()[u] === space);
+const shared = () => spaces().length > 1;
+
+// Opens another wardrobe on this phone. The choices made in this one are put aside with it.
+function openWardrobe(space) {
+  const mine = Object.keys(localStorage).filter(k => k.startsWith('ww_') && !PHONE_PREFS.includes(k.slice(3)));
+  const aside = JSON.stringify(Object.fromEntries(mine.map(k => [k, localStorage.getItem(k)])));
+  let next = {};
+  try { next = JSON.parse(localStorage.getItem('wws_' + space) || '{}'); } catch {}
+  localStorage.setItem('wws_' + SPACE, aside);
+  localStorage.setItem('ww_spaces', JSON.stringify([...new Set([...spaces(), SPACE, space])]));
+  localStorage.setItem('ww_space', JSON.stringify(space));
+  mine.forEach(k => localStorage.removeItem(k));
+  Object.entries(next).forEach(([k, v]) => localStorage.setItem(k, v));
+  localStorage.removeItem('wws_' + space);
+  history.replaceState(null, '', location.pathname + location.search);
+  location.reload();
+}
+const claim = (uid, space) => localStorage.setItem('ww_people', JSON.stringify({ ...people(), [uid]: space }));
+
+function askWhose(user) {
+  const n = state.items.length, other = !!ownerOf(SPACE), what = n ? `${n} item${n === 1 ? '' : 's'} of clothing` : 'a saved wardrobe';
+  return new Promise(resolve => {
+    document.querySelectorAll('.sheet-wrap, .touch').forEach(x => x.remove());
+    const el = document.createElement('div');
+    el.className = 'sheet-wrap'; el.id = 'whose';
+    const mine = `<button class="btn ${other ? 'ghost' : 'primary'} block" data-a="mine">${other ? 'Copy these clothes into my account' : 'Yes, add them to my account'}</button>`;
+    const empty = `<button class="btn ${other ? 'primary' : 'ghost'} block" data-a="empty">${other ? 'Start my own empty wardrobe' : 'No, start my own empty wardrobe'}</button>`;
+    el.innerHTML = `<div class="sheet whose" role="dialog" aria-modal="true"><h3>${other ? 'Someone else uses WearWise on this phone' : 'Are the clothes on this phone yours?'}</h3>
+      <p>You signed in as <b>${esc(user.email || user.name)}</b>. This phone holds ${what}${other ? ' from another account' : ''}.</p>
+      ${other ? empty + mine : mine + empty}
+      <button class="btn ghost block" data-a="cancel">Cancel and sign out</button>
+      <p class="small muted">The clothes and photos already here stay safe on this phone, whichever you choose.</p></div>`;
+    el.addEventListener('click', e => { const a = e.target.dataset.a; if (a) { el.remove(); resolve(a); } });
+    document.body.appendChild(el);
+  });
+}
+
+// Runs before anything is sent or fetched. True when the open wardrobe belongs to this account.
+async function rightWardrobe(user, before) {
+  const mine = people()[user.uid];
+  if (mine === SPACE) return true;
+  if (mine !== undefined) { openWardrobe(mine); return false; }
+  const used = hasRecords() || state.wishes.length || (await db.allItems()).length;
+  const owner = ownerOf(SPACE);
+  // Nobody's yet: an empty wardrobe, or the account that was already using it before version 4.8.0.
+  if (!owner && (!used || (before && before === (user.name || user.email)))) { claim(user.uid, SPACE); return true; }
+  const answer = used ? await askWhose(user) : 'empty';
+  if (cloud.user?.uid !== user.uid) return false; // signed out or changed account meanwhile
+  if (people()[user.uid] !== undefined) return rightWardrobe(user, ''); // answered in another window
+  if (answer === 'cancel') { setPref('skipSignIn', true); await cloud.signOut(); return false; }
+  if (answer === 'mine' && !owner) { claim(user.uid, SPACE); return true; }
+  const space = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  if (answer === 'mine') {
+    toast('Copying…', 60000);
+    await copyWardrobe(space);
+    const own = Object.fromEntries(Object.keys(localStorage).filter(k => k.startsWith('ww_') && !PHONE_PREFS.includes(k.slice(3))).map(k => [k, localStorage.getItem(k)]));
+    localStorage.setItem('wws_' + space, JSON.stringify(own));
+  }
+  claim(user.uid, space);
+  openWardrobe(space);
+  return false;
+}
+// After signing out on a shared phone, the next person must not land in this wardrobe.
+function leaveWardrobe() {
+  if (!shared() || !ownerOf(SPACE)) return false;
+  const free = spaces().find(s => !ownerOf(s));
+  openWardrobe(free !== undefined ? free : Math.random().toString(36).slice(2, 10) + Date.now().toString(36));
+  return true;
+}
+// Another window of WearWise on this phone moved to a different wardrobe.
+window.addEventListener('storage', e => { if (e.key === 'ww_space' && e.newValue !== JSON.stringify(SPACE)) location.reload(); });
+
 // ---------- Sync ----------
 async function syncNow(manual) {
-  if (!cloud.user || cloud.deleting) return;
+  if (!cloud.user || cloud.deleting || cloud.hold) return;
   try {
     if (manual) toast('Syncing…');
     const mine = () => JSON.stringify([pref('options', null), pref('region', null)]);
@@ -1574,6 +1673,7 @@ function renderSignIn() {
       <button class="btn primary block" id="gIn">Sign in with Google</button>
       <button class="btn ghost block" id="skip">Continue without signing in</button>
       <p class="small muted">Signing in keeps your item details safe if you change phones. Photos stay on this phone.</p>
+      ${shared() ? '<p class="small">More than one person uses this phone. Sign in to see your own wardrobe.</p>' : ''}
       <p class="small"><a href="get.html">What WearWise does and how to install it</a><br><a href="privacy.html">Privacy policy</a></p>
     </div>`;
   document.getElementById('gIn').onclick = async () => { try { await cloud.signIn(); } catch (e) { toast(e.message, 4000); } };
@@ -2920,6 +3020,7 @@ if ('serviceWorker' in navigator) {
 }
 
 (async function start() {
+  whenSaveFails(notSaved);
   await loadItems();
   await loadLogs();
   await loadP3();
@@ -2930,8 +3031,19 @@ if ('serviceWorker' in navigator) {
   // Show the wardrobe on this phone straight away. Google sign-in and sync catch up in the background.
   const signedIn = pref('signedIn', null); // name of the signed-in person, '' after signing out, null if not known yet
   if (pref('skipSignIn', false) || signedIn || (signedIn === null && state.items.length)) enterApp(); else renderSignIn();
-  cloud.onChange(user => {
+  let checking = '';
+  cloud.onChange(async user => {
     if (user) {
+      if (cloud.hold) {
+        try {
+          if (checking === user.uid) return;
+          checking = user.uid;
+          if (!(await rightWardrobe(user, signedIn))) { checking = ''; return; }
+        } catch (e) { // no space for a second wardrobe, for example: nothing is mixed, and the person is signed out again
+          checking = ''; notSaved(e); setPref('skipSignIn', true); await cloud.signOut(); return;
+        }
+        checking = ''; cloud.hold = false;
+      }
       const news = pref('signedIn', null) !== (user.name || user.email);
       setPref('skipSignIn', false);
       setPref('signedIn', user.name || user.email);
@@ -2941,7 +3053,11 @@ if ('serviceWorker' in navigator) {
       return;
     }
     if (!cloud._fb && !$app.classList.contains('gate')) { refreshScreen(); return; } // no connection to Google: carry on with what is on the phone
-    if (cloud._fb) setPref('signedIn', '');
+    if (cloud._fb) {
+      const left = !!pref('signedIn', '');
+      setPref('signedIn', '');
+      if (left && !cloud.deleting && leaveWardrobe()) return;
+    }
     if (!pref('skipSignIn', false)) renderSignIn();
     else { refreshScreen(); settleOptions(); }
   });
